@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// A value as it appears in a TCK result table.
 #[derive(Debug, Clone)]
@@ -84,7 +85,23 @@ impl TckValue {
     }
 }
 
+/// Significant digits floats are rendered with, or 0 for exact rendering.
+static FLOAT_DIGITS: AtomicUsize = AtomicUsize::new(0);
+
+/// Renders floats rounded to `digits` significant digits from now on, so that
+/// results of the JVM's and Rust's math libraries, which may differ in the
+/// last bits, compare equal. The TCK keeps exact rendering.
+pub fn set_float_digits(digits: usize) {
+    FLOAT_DIGITS.store(digits, Ordering::Relaxed);
+}
+
 fn render_float(out: &mut String, f: f64) {
+    let digits = FLOAT_DIGITS.load(Ordering::Relaxed);
+    let f = if digits > 0 && f.is_finite() && f != 0.0 {
+        format!("{:.*e}", digits - 1, f).parse().unwrap_or(f)
+    } else {
+        f
+    };
     if f.is_nan() {
         out.push_str("NaN");
     } else if f.is_infinite() {

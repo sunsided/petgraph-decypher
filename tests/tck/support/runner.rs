@@ -25,8 +25,10 @@ pub enum Outcome {
     Skip(String),
 }
 
-/// Parses a feature file and expands its scenarios.
-pub fn load(features_dir: &Path, path: &Path) -> Vec<Scenario> {
+/// Parses a feature file and expands its scenarios. With `ids_by_name`, a
+/// scenario's id names it by its name instead of its line, so that the id
+/// survives edits elsewhere in a generated file.
+pub fn load(features_dir: &Path, path: &Path, ids_by_name: bool) -> Vec<Scenario> {
     let source = std::fs::read_to_string(path)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", path.display()));
     let feature =
@@ -40,7 +42,11 @@ pub fn load(features_dir: &Path, path: &Path) -> Vec<Scenario> {
 
     let mut out = Vec::new();
     for scenario in &feature.scenarios {
-        let id = format!("{rel}:{}", scenario.line);
+        let id = if ids_by_name {
+            format!("{rel}:{}", scenario.name)
+        } else {
+            format!("{rel}:{}", scenario.line)
+        };
         let ignored = feature_ignored || is_ignored(&scenario.tags);
         let base: Vec<Step> = feature
             .background

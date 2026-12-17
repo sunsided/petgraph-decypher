@@ -1,0 +1,25 @@
+# Neo4j server for recording the function conformance suite
+# (`tests/conformance_record.rs`); see tests/conformance/README.md.
+#
+#   docker compose up -d --wait
+#   NEO4J5_URL=http://localhost:17474 cargo test --test conformance_record -- --nocapture
+#   docker compose down -v
+#
+# The password is a fixed test value: the server holds only the fixture graph
+# and runs locally.
+services:
+  neo4j5:
+    image: neo4j:5.26.34-community
+    environment:
+      NEO4J_AUTH: neo4j/conformance-oracle
+      NEO4J_server_memory_heap_initial__size: 512m
+      NEO4J_server_memory_heap_max__size: 512m
+      NEO4J_server_memory_pagecache_size: 64m
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q --spider http://localhost:7474 || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+      start_period: 10s
+    ports:
+      - "17474:7474"
