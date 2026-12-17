@@ -1,5 +1,13 @@
 # petgraph-decypher
 
+[![crates.io](https://img.shields.io/crates/v/petgraph-decypher.svg)](https://crates.io/crates/petgraph-decypher)
+[![docs.rs](https://img.shields.io/docsrs/petgraph-decypher)](https://docs.rs/petgraph-decypher)
+[![CI](https://github.com/sunsided/petgraph-decypher/actions/workflows/ci.yml/badge.svg)](https://github.com/sunsided/petgraph-decypher/actions/workflows/ci.yml)
+[![codecov](https://codecov.io/gh/sunsided/petgraph-decypher/graph/badge.svg)](https://codecov.io/gh/sunsided/petgraph-decypher)
+[![MSRV](https://img.shields.io/crates/msrv/petgraph-decypher)](https://crates.io/crates/petgraph-decypher)
+[![License](https://img.shields.io/crates/l/petgraph-decypher)](https://github.com/sunsided/petgraph-decypher#license)
+[![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
+
 Cypher-compatible front-end for [`petgraph`](https://crates.io/crates/petgraph):
 build, query, and mutate graphs with
 [openCypher](https://opencypher.org/)-compatible queries.
@@ -64,7 +72,7 @@ Queries using a feature marked ❌ fail with an error (a parse error or
 ## openCypher conformance
 
 `cargo test --test tck` executes the official openCypher TCK (release 2024.3,
-vendored in [`tests/tck`](tests/tck/README.md)) against petgraph graphs and
+vendored in [`tests/tck`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/tck/README.md)) against petgraph graphs and
 compares result tables, errors and side effects: **2764 of 3897 scenarios
 pass**. Of the 1082 failing, most need temporal types; the others are
 `EXISTS` / `COUNT` subqueries, argument errors that decypher reports
@@ -77,7 +85,7 @@ breaks or a listed one starts passing.
 graph against results recorded from Neo4j 5.26: 1292 scenarios over typical,
 edge-case and wrongly typed arguments, of which 1224 match. The 68 others are
 deliberate differences, listed in
-[`tests/conformance`](tests/conformance/README.md). `tests/path_oracle.rs`
+[`tests/conformance`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/conformance/README.md). `tests/path_oracle.rs`
 checks variable-length matches and the path functions against a reference
 breadth-first search on random graphs.
 
@@ -168,12 +176,21 @@ pub struct EdgeData {
 `examples/indiana_jones.rs` builds a small movie graph and runs read,
 aggregation and mutation queries against it.
 
+## MSRV
+
+The minimum supported Rust version is 1.94, set by `decypher`. Raising it is not a
+breaking change.
+
+## Contributing
+
+See [CONTRIBUTING.md](https://github.com/sunsided/petgraph-decypher/blob/main/CONTRIBUTING.md).
+
 ## License
 
-Licensed under either of [EUPL-1.2](LICENSE-EUPL), [MIT](LICENSE-MIT) or
-[Apache-2.0](LICENSE-APACHE) at your option.
+Licensed under either of [EUPL-1.2](https://github.com/sunsided/petgraph-decypher/blob/main/LICENSE-EUPL), [MIT](https://github.com/sunsided/petgraph-decypher/blob/main/LICENSE-MIT) or
+[Apache-2.0](https://github.com/sunsided/petgraph-decypher/blob/main/LICENSE-APACHE) at your option.
 
-The code in `examples/` is public domain ([CC0-1.0](LICENSES/CC0-1.0.txt)): copy it into
+The code in `examples/` is public domain ([CC0-1.0](https://github.com/sunsided/petgraph-decypher/blob/main/LICENSES/CC0-1.0.txt)): copy it into
 anything. The vendored openCypher TCK in `tests/tck/` keeps its Apache-2.0 license.
 
 Unless you explicitly state otherwise, any contribution intentionally submitted for
