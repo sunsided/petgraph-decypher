@@ -3,6 +3,8 @@
 //! Rows are vectors of slots indexed by HIR [`BindingId`]: `None` is an
 //! unbound variable. Each operation of a query part maps the current rows to
 //! new ones.
+//!
+//! [`BindingId`]: decypher::hir::BindingId
 
 mod eval;
 pub(crate) mod functions;
@@ -12,9 +14,10 @@ mod value_type;
 
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
-use decypher::hir::ExprId;
 use decypher::hir::ops::{MatchMode, MatchOp, Operation, ProjectOp, SortDirection};
+use decypher::hir::{BindingId, ExprId};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
@@ -27,8 +30,20 @@ use functions::{Accumulator, Function};
 
 pub(crate) use mutate::{Access, ReadOnly, ReadWrite};
 
-pub(crate) type Row = Vec<Option<Value>>;
+/// One row of bindings, indexed by [`BindingId`]: `None` is an unbound
+/// variable.
+///
+/// The slots share their values, so a copy of a row (one per `UNWIND` item or
+/// match) copies pointers and not the lists and maps in the row.
+pub(crate) type Row = Vec<Option<Rc<Value>>>;
 type Result<T> = std::result::Result<T, CypherError>;
+
+/// The value of `binding` in `row`; `null` when it is unbound.
+pub(crate) fn bound(row: &Row, binding: BindingId) -> Value {
+    row.get(binding.0)
+        .and_then(|slot| slot.as_deref().cloned())
+        .unwrap_or_default()
+}
 
 /// Query parameters by name (without the leading `$`).
 pub type Parameters = std::collections::HashMap<String, Value>;
@@ -128,33 +143,43 @@ impl<'q, A: Access> Executor<'q, A> {
         self.enter_unit(branch.unit);
         let mut rows = vec![vec![None; self.slots]];
         for part in &self.q.hir.parts[branch.parts.clone()] {
-            for op in &part.operations {
-                rows = self.op(op, rows)?;
-            }
+            rows = self.ops(&part.operations, rows)?;
         }
         if !branch.returns {
             return Ok(Vec::new());
         }
         Ok(rows
             .into_iter()
-            .map(|row| {
-                branch
-                    .outputs
-                    .iter()
-                    .map(|b| row[b.0].clone().unwrap_or_default())
-                    .collect()
-            })
+            .map(|row| branch.outputs.iter().map(|&b| bound(&row, b)).collect())
             .collect())
     }
 
-    fn op(&mut self, op: &'q Operation, rows: Vec<Row>) -> Result<Vec<Row>> {
+    /// Runs `ops` in order, each on the rows of the one before.
+    fn ops(&mut self, ops: &'q [Operation], mut rows: Vec<Row>) -> Result<Vec<Row>> {
+        for (i, op) in ops.iter().enumerate() {
+            rows = self.op(op, rows, &ops[i + 1..])?;
+        }
+
+        Ok(rows)
+    }
+
+    /// Runs one operation on `rows`. `rest` holds the operations that follow
+    /// it, which tell a `MATCH` how many rows it must find.
+    fn op(&mut self, op: &'q Operation, rows: Vec<Row>, rest: &[Operation]) -> Result<Vec<Row>> {
         match op {
             Operation::Match(m) => {
                 reject_match_mode(m)?;
+                let limit = self.rows_needed(rest)?;
                 let mut out = Vec::new();
                 for row in &rows {
-                    out.extend(self.match_pattern(&m.pattern, row, &m.predicates, None)?);
+                    let remaining = limit.map(|l| l.saturating_sub(out.len()));
+                    if remaining == Some(0) {
+                        break;
+                    }
+
+                    out.extend(self.match_pattern(&m.pattern, row, &m.predicates, remaining)?);
                 }
+
                 Ok(out)
             }
             Operation::OptionalMatch(m) => {
@@ -180,7 +205,7 @@ impl<'q, A: Access> Executor<'q, A> {
                     };
                     for item in items {
                         let mut row = row.clone();
-                        row[u.variable.0] = Some(item);
+                        row[u.variable.0] = Some(Rc::new(item));
                         out.push(row);
                     }
                 }
@@ -231,7 +256,7 @@ impl<'q, A: Access> Executor<'q, A> {
             Operation::Create(c) => {
                 let mut out = Vec::with_capacity(rows.len());
                 for mut row in rows {
-                    self.create_pattern(&c.pattern, &mut row)?;
+                    self.create_pattern(&c.pattern, &mut row, false)?;
                     out.push(row);
                 }
                 Ok(out)
@@ -278,11 +303,8 @@ impl<'q, A: Access> Executor<'q, A> {
                     };
                     for item in items {
                         let mut inner = row.clone();
-                        inner[f.variable.0] = Some(item);
-                        let mut inner_rows = vec![inner];
-                        for op in &f.operations {
-                            inner_rows = self.op(op, inner_rows)?;
-                        }
+                        inner[f.variable.0] = Some(Rc::new(item));
+                        self.ops(&f.operations, vec![inner])?;
                     }
                 }
                 Ok(rows)
@@ -308,16 +330,13 @@ impl<'q, A: Access> Executor<'q, A> {
                 .map(|item| self.eval(item.expression, &row))
                 .collect::<Result<Vec<_>>>()?;
             for (item, value) in p.items.iter().zip(values) {
-                row[item.alias.0] = Some(value);
+                row[item.alias.0] = Some(Rc::new(value));
             }
             out.push(row);
         }
         if p.distinct {
             dedup(&mut out, |row| {
-                p.items
-                    .iter()
-                    .map(|i| row[i.alias.0].clone().unwrap_or_default())
-                    .collect()
+                p.items.iter().map(|i| bound(row, i.alias)).collect()
             });
         }
         Ok(out)
@@ -373,14 +392,37 @@ impl<'q, A: Access> Executor<'q, A> {
         for (key, accs) in groups {
             let mut row = vec![None; self.slots];
             for (k, value) in a.grouping_keys.iter().zip(key) {
-                row[k.alias.0] = Some(value);
+                row[k.alias.0] = Some(Rc::new(value));
             }
             for (item, acc) in a.aggregates.iter().zip(accs) {
-                row[item.alias.0] = Some(acc.finish()?);
+                row[item.alias.0] = Some(Rc::new(acc.finish()?));
             }
             out.push(row);
         }
         Ok(out)
+    }
+
+    /// The most rows that the operations in `rest` use, when they map rows
+    /// one to one up to a `LIMIT`: a `MATCH` before them can then stop early.
+    /// `None` when they can use every row, or when a `SKIP` / `LIMIT` count
+    /// can change between evaluations (`rand()`).
+    fn rows_needed(&self, rest: &[Operation]) -> Result<Option<usize>> {
+        let no_row = Row::new();
+        let mut skipped = 0_usize;
+        for op in rest {
+            match op {
+                Operation::Project(p) if !p.distinct => {}
+                Operation::Skip(s) if self.is_fixed(s.count, &no_row) => {
+                    skipped = skipped.saturating_add(self.count(s.count, "SKIP")?);
+                }
+                Operation::Limit(l) if self.is_fixed(l.count, &no_row) => {
+                    return Ok(Some(skipped.saturating_add(self.count(l.count, "LIMIT")?)));
+                }
+                _ => return Ok(None),
+            }
+        }
+
+        Ok(None)
     }
 
     /// The row count of `SKIP` / `LIMIT`: a non-negative integer.

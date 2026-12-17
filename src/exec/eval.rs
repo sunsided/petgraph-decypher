@@ -1,6 +1,7 @@
 //! Expression evaluation directly over the HIR expression arena.
 
 use std::cmp::Ordering;
+use std::rc::Rc;
 
 use decypher::hir::expr::{
     BinaryOp, CaseExpr, CollectionQuantifier, ComparisonOperator, Literal, MapProjectionItem,
@@ -8,12 +9,12 @@ use decypher::hir::expr::{
 };
 use decypher::hir::{ExprId, ExprKind};
 
-use super::functions::{self, Function, Scalar, format_float};
-use super::{Access, Executor, Result, Row};
+use super::functions::{self, Function, Scalar};
+use super::{Access, Executor, Result, Row, bound};
 use crate::element::{CypherEdge, CypherNode};
 use crate::error::CypherError;
 use crate::graph::CypherGraph;
-use crate::value::{Properties, Value};
+use crate::value::{Properties, Value, format_float};
 
 fn type_error(what: &str, value: &Value) -> CypherError {
     CypherError::TypeMismatch(format!("{what} does not accept {}", value.type_name()))
@@ -183,7 +184,7 @@ impl<A: Access> Executor<'_, A> {
                 Literal::Float(f) => Value::Float(*f),
                 Literal::String(s) => Value::String(s.clone()),
             }),
-            ExprKind::Binding(b) => Ok(row.get(b.0).and_then(Clone::clone).unwrap_or_default()),
+            ExprKind::Binding(b) => Ok(bound(row, *b)),
             ExprKind::Parameter(p) => Ok(self.param(*p).clone()),
             ExprKind::Property { base, key } => {
                 let base = self.eval(*base, row)?;
@@ -240,7 +241,7 @@ impl<A: Access> Executor<'_, A> {
                 let mut inner = row.clone();
                 let mut out = Vec::with_capacity(items.len());
                 for item in items {
-                    inner[lc.variable.0] = Some(item);
+                    inner[lc.variable.0] = Some(Rc::new(item));
                     if let Some(filter) = lc.filter
                         && !self.is_true(filter, &inner)?
                     {
@@ -248,7 +249,7 @@ impl<A: Access> Executor<'_, A> {
                     }
                     out.push(match lc.map {
                         Some(map) => self.eval(map, &inner)?,
-                        None => inner[lc.variable.0].clone().unwrap_or_default(),
+                        None => bound(&inner, lc.variable),
                     });
                 }
                 Ok(Value::List(out))
@@ -284,7 +285,7 @@ impl<A: Access> Executor<'_, A> {
                 let (mut trues, mut nulls) = (0usize, 0usize);
                 let total = items.len();
                 for item in items {
-                    inner[variable.0] = Some(item);
+                    inner[variable.0] = Some(Rc::new(item));
                     let t = match predicate {
                         Some(p) => truth(&self.eval(*p, &inner)?, "list predicate")?,
                         None => Some(true),
@@ -322,13 +323,13 @@ impl<A: Access> Executor<'_, A> {
                     other => return Err(type_error("reduce", &other)),
                 };
                 let mut inner = row.clone();
-                inner[accumulator.0] = Some(self.eval(*init, row)?);
+                inner[accumulator.0] = Some(Rc::new(self.eval(*init, row)?));
                 for item in items {
-                    inner[variable.0] = Some(item);
+                    inner[variable.0] = Some(Rc::new(item));
                     let next = self.eval(*expression, &inner)?;
-                    inner[accumulator.0] = Some(next);
+                    inner[accumulator.0] = Some(Rc::new(next));
                 }
-                Ok(inner[accumulator.0].take().unwrap_or_default())
+                Ok(bound(&inner, *accumulator))
             }
             // shortcut: allReduce is rejected rather than evaluated; implement
             // it with quantified path patterns, where it is used.
@@ -418,7 +419,7 @@ impl<A: Access> Executor<'_, A> {
                 }))
             }
             ExprKind::MapProjection { base, items } => {
-                let base = row[base.0].clone().unwrap_or_default();
+                let base = bound(row, *base);
                 if base.is_null() {
                     return Ok(Value::Null);
                 }
@@ -484,6 +485,14 @@ impl<A: Access> Executor<'_, A> {
         match op {
             BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
                 let a = truth(&self.eval(left, row)?, "boolean operator")?;
+                // Like Neo4j, a deciding left side skips the right side, so a
+                // guard such as `d <> 0 AND 10 / d > 1` cannot fail.
+                match (op, a) {
+                    (BinaryOp::And, Some(false)) => return Ok(Value::Boolean(false)),
+                    (BinaryOp::Or, Some(true)) => return Ok(Value::Boolean(true)),
+                    _ => {}
+                }
+
                 let b = truth(&self.eval(right, row)?, "boolean operator")?;
                 Ok(from_truth(match (op, a, b) {
                     (BinaryOp::And, Some(false), _) | (BinaryOp::And, _, Some(false)) => {
