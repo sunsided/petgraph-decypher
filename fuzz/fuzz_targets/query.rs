@@ -7,6 +7,7 @@
 //! resource limits. Report such a finding only when a small query causes it.
 
 #![no_main]
+#![forbid(unsafe_code)]
 
 use libfuzzer_sys::fuzz_target;
 use petgraph::Graph;

@@ -46,7 +46,7 @@ CONFORMANCE_BLESS=1 cargo test --test conformance
 
 - `var`, `varP`, `exists(n.prop)` and `length()` of a string or a list:
   kept by the engine, gone from Neo4j 5. `var`, `varP` and `exists` are
-  checked by hand in `tests/function_tests.rs` instead.
+  checked by hand in `tests/it/functions.rs` instead.
 - `range()` with a `null` argument is `null`, by Cypher's null propagation,
   as in Memgraph; the TCK says nothing, and Neo4j raises a `TypeError`
   (undocumented, through 2026.11).

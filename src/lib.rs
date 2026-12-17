@@ -59,6 +59,8 @@
 //! algorithms run on the selected slice and report results for the original
 //! graph; [`Selection::subgraph`] copies the slice into a graph of its own.
 
+#![forbid(unsafe_code)]
+
 mod element;
 pub mod error;
 mod exec;
