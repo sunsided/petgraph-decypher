@@ -1,0 +1,1 @@
+MATCH (n:A) OPTIONAL MATCH (n)-[:T]->(m) DETACH DELETE m RETURN count(*)

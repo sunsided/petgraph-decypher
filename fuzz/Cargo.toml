@@ -1,0 +1,25 @@
+[package]
+name = "petgraph-decypher-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+# A workspace of its own: cargo-fuzz needs nightly, the main crate does not.
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+petgraph = "0.8"
+
+[dependencies.petgraph-decypher]
+path = ".."
+
+[[bin]]
+name = "query"
+path = "fuzz_targets/query.rs"
+test = false
+doc = false
+bench = false
