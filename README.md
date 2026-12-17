@@ -46,15 +46,16 @@ assert_eq!(row.get("b.age"), Some(&Value::from(42)));
 | `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION [ALL]`, `;`-separated statements | ✅ |
 | `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`, aggregation (`count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, percentiles) | ✅ |
 | `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET`, `REMOVE`, `[DETACH] DELETE`, `FOREACH` | ✅ |
-| Variable-length relationships (`*1..3`), path variables, label expressions (`:A\|B`, `:!A`) and dynamic labels (`:$(expr)`) when matching | ✅ |
-| Parameters (`$name`), dynamic properties (`n[key]`, `SET n[key] = …`), list/pattern comprehensions, quantifiers, `reduce`, `CASE`, map projection, list slices | ✅ |
+| Variable-length relationships (`*1..3`), path variables, `WHERE` inside node or relationship patterns, label expressions (`:A\|B`, `:!A`) and dynamic labels (`:$(expr)`, `:$any(expr)`) when matching | ✅ |
+| Parameters (`$name`), dynamic properties (`n[key]`, `SET n[key] = …`, `REMOVE n[key]`), dynamic labels in `SET` / `REMOVE`, list/pattern comprehensions, quantifiers, `reduce`, `CASE`, map projection, list slices | ✅ |
 | Scalar, string, math, list and graph functions (`labels`, `type`, `nodes`, `keys`, `toUpper`, `substring`, `sqrt`, `range`, …) | ✅ |
 | Newer functions: `to…OrNull`, `to…List`, `isEmpty`, `isNaN`, `nullIf`, `char_length`, `lower` / `upper` / `btrim`, `valueType`, `elementId`, `randomUUID`, `timestamp`, `round(x, precision, mode)`, `var` / `varP` | ✅ |
-| `shortestPath` / `allShortestPaths` / `SHORTEST`, quantified path patterns (`((a)-->(b)){1,3}`), `WHERE` inside node or relationship patterns | ❌ |
-| Label expressions and dynamic labels in `CREATE` / `MERGE` / `SET` / `REMOVE`; `REMOVE n[key]` | ❌ |
+| `shortestPath` / `allShortestPaths` / `SHORTEST` / `ANY`, quantified path patterns (`((a)-->(b)){1,3}`), `WALK` / `ACYCLIC`, `REPEATABLE ELEMENTS` | ❌ |
+| Label expressions and dynamic labels in `CREATE` / `MERGE` | ❌ |
 | Temporal types and functions (`date()`, `duration()`, …) | ❌ |
 | `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` subqueries, `CALL`, procedures, `LOAD CSV` | ❌ |
-| `=~`, `\|\|` concatenation, type predicates (`IS ::`), `IS NORMALIZED` | ❌ |
+| `=~`, `\|\|` concatenation, type predicates (`IS ::`), `IS NORMALIZED`, `allReduce`, map comprehensions, interpolated strings, `IS BEFORE` / `IS AFTER` | ❌ |
+| Cypher 25 query composition (`NEXT`, `WHEN`, `{ … }`), `SHOW`, `EXPLAIN` / `PROFILE` | ❌ |
 | Spatial functions (`point`, `distance`), `vector.similarity.*`, `normalize`, hyperbolic functions | ❌ |
 
 Queries using a feature marked ❌ fail with an error (a parse error or
@@ -64,10 +65,11 @@ Queries using a feature marked ❌ fail with an error (a parse error or
 
 `cargo test --test tck` executes the official openCypher TCK (release 2024.3,
 vendored in [`tests/tck`](tests/tck/README.md)) against petgraph graphs and
-compares result tables, errors and side effects: **2746 of 3897 scenarios
-pass**. Of the 1100 failing, most need temporal types; the others are
-`EXISTS` / `COUNT` subqueries and argument errors that decypher reports
-while preparing a query where the TCK expects them at runtime. They are
+compares result tables, errors and side effects: **2764 of 3897 scenarios
+pass**. Of the 1082 failing, most need temporal types; the others are
+`EXISTS` / `COUNT` subqueries, argument errors that decypher reports
+while preparing a query where the TCK expects them at runtime, and four
+queries the TCK rejects but Neo4j, and so decypher, accepts. They are
 listed in `tests/tck/known_failures.txt`; the test fails if a new scenario
 breaks or a listed one starts passing.
 

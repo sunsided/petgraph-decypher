@@ -84,6 +84,8 @@ fn predicates_and_lengths() {
     assert_eq!(ok("isNaN(1)"), Value::from(false));
     assert_eq!(ok("isNaN(null)"), Value::Null);
     assert_eq!(ok("char_length('Alice')"), Value::from(5));
+    assert_eq!(ok("length('Alice')"), Value::from(5));
+    assert_eq!(ok("length([1, 2])"), Value::from(2));
     assert_eq!(ok("character_length('é😀')"), Value::from(2));
     assert_eq!(ok("char_length(null)"), Value::Null);
 }
