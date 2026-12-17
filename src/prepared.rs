@@ -7,10 +7,11 @@ use decypher::ValueTypes;
 use decypher::ast::clause::Return;
 use decypher::ast::query::{
     QueryBody, QueryOption, RegularQuery, SinglePartBody, SingleQuery, SingleQueryKind,
+    Statement as AstStatement, Union,
 };
 use decypher::hir::arena::{Id, Interner};
 use decypher::hir::ops::Operation;
-use decypher::hir::{BindingId, HirQuery, LowerConfig, Signature};
+use decypher::hir::{BindingId, Catalog, HirQuery, LowerConfig, Signature};
 
 use crate::error::CypherError;
 use crate::exec::functions::Function;
@@ -174,26 +175,7 @@ impl Query {
     pub fn new(text: &str) -> Result<Self, CypherError> {
         let cst = decypher::parse_cst(text);
         let ast = decypher::parse(cst).map_err(|e| CypherError::ParseError(e.to_string()))?;
-
-        let mut catalog = decypher::hir::Catalog::default();
-        catalog.set_strict(true);
-        // Not in Neo4j 5's catalog, which decypher follows, but supported here.
-        catalog
-            .register_aggregate("var")
-            .register_aggregate("varP")
-            // Neo4j truncates a float precision; decypher wants an integer.
-            .register_function(
-                "round",
-                Signature::new(&[ValueTypes::NUMBER, ValueTypes::NUMBER, ValueTypes::STRING])
-                    .optional(2)
-                    .returns(ValueTypes::FLOAT),
-            )
-            .register_function(
-                "length",
-                Signature::new(&[ValueTypes::PATH | ValueTypes::STRING | ValueTypes::LIST])
-                    .returns(ValueTypes::INTEGER),
-            );
-        let config = LowerConfig { catalog };
+        let config = LowerConfig { catalog: catalog() };
         let hir = decypher::hir::lower::lower(&ast, &config)
             .map_err(|d| CypherError::InvalidQuery(d.to_string()))?;
 
@@ -201,69 +183,15 @@ impl Query {
         let mut statements = Vec::new();
         let mut next_part = 0;
         for statement in &ast.statements {
-            // `EXPLAIN` must not run the query, and `PROFILE` would need a plan.
-            if statement
-                .options
-                .iter()
-                .any(|o| matches!(o, QueryOption::Explain | QueryOption::Profile))
-            {
-                return Err(CypherError::Unsupported("EXPLAIN and PROFILE".into()));
-            }
-            let (single, unions) = match &statement.body {
-                QueryBody::SingleQuery(sq) => (sq, &[][..]),
-                QueryBody::Composite(ns) => match &ns.parts[..] {
-                    [RegularQuery::Union(u)] => (&u.single_query, &u.unions[..]),
-                    // Lowering already rejects `WHEN` and local definitions.
-                    _ => return Err(CypherError::Unsupported("NEXT and WHEN".into())),
-                },
-                QueryBody::Standalone(_) => {
-                    return Err(CypherError::Unsupported("procedure calls".into()));
-                }
-                QueryBody::Show(_) => return Err(CypherError::Unsupported("SHOW commands".into())),
-                _ => return Err(CypherError::Unsupported("schema and admin commands".into())),
+            let (single, unions) = statement_queries(statement)?;
+            let statement = if unions.is_empty() {
+                plain_statement(&units[0], &mut next_part, single)?
+            } else {
+                union_statement(&mut units, &mut next_part, single, unions)?
             };
-            if unions.is_empty() {
-                let count = match &single.kind {
-                    SingleQueryKind::SinglePart(_) => 1,
-                    SingleQueryKind::MultiPart(mp) => mp.parts.len() + 1,
-                    // Rejected by `Unit::branch`.
-                    SingleQueryKind::Block(_) => 1,
-                };
-                let parts = next_part..next_part + count;
-                next_part += count;
-                let branch = units[0].branch(0, parts, single)?;
-                statements.push(Statement {
-                    branches: vec![branch],
-                    distinct: false,
-                });
-                continue;
-            }
-            // A union is one part holding the branches as queries of their own.
-            // Move the branches out: each becomes a unit of its own, and the
-            // read-only check below scans those units.
-            let Some(Operation::Union(union)) = units[0]
-                .hir
-                .parts
-                .get_mut(next_part)
-                .and_then(|p| p.operations.first_mut())
-            else {
-                return Err(mismatch());
-            };
-            let (branch_hirs, distinct) = (std::mem::take(&mut union.branches), union.distinct);
-            next_part += 1;
-            let singles = std::iter::once(single).chain(unions.iter().map(|u| &u.single_query));
-            if branch_hirs.len() != unions.len() + 1 {
-                return Err(mismatch());
-            }
-            let mut branches = Vec::new();
-            for (sq, hir) in singles.zip(branch_hirs) {
-                let parts = 0..hir.parts.len();
-                units.push(Unit::new(hir)?);
-                let index = units.len() - 1;
-                branches.push(units[index].branch(index, parts, sq)?);
-            }
-            statements.push(Statement { branches, distinct });
+            statements.push(statement);
         }
+
         if next_part != units[0].hir.parts.len() {
             return Err(mismatch());
         }
@@ -304,6 +232,134 @@ impl std::str::FromStr for Query {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::new(s)
     }
+}
+
+/// The function catalog for the strict lowering, with this crate's
+/// additions and changes to decypher's default catalog.
+fn catalog() -> Catalog {
+    let mut catalog = Catalog::default();
+    catalog.set_strict(true);
+    // Not in Neo4j 5's catalog, which decypher follows, but supported here.
+    catalog
+        .register_aggregate("var")
+        .register_aggregate("varP")
+        // Neo4j truncates a float precision; decypher wants an integer.
+        .register_function(
+            "round",
+            Signature::new(&[ValueTypes::NUMBER, ValueTypes::NUMBER, ValueTypes::STRING])
+                .optional(2)
+                .returns(ValueTypes::FLOAT),
+        )
+        .register_function(
+            "length",
+            Signature::new(&[ValueTypes::PATH | ValueTypes::STRING | ValueTypes::LIST])
+                .returns(ValueTypes::INTEGER),
+        );
+    catalog
+}
+
+/// The first single query of `statement` and the `UNION` branches that
+/// follow it. The slice is empty for a statement without `UNION`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::Unsupported`] for `EXPLAIN`, `PROFILE`, `NEXT`,
+/// `WHEN`, procedure calls, `SHOW` and schema or admin commands.
+fn statement_queries(statement: &AstStatement) -> Result<(&SingleQuery, &[Union]), CypherError> {
+    // `EXPLAIN` must not run the query, and `PROFILE` would need a plan.
+    if statement
+        .options
+        .iter()
+        .any(|o| matches!(o, QueryOption::Explain | QueryOption::Profile))
+    {
+        return Err(CypherError::Unsupported("EXPLAIN and PROFILE".into()));
+    }
+
+    match &statement.body {
+        QueryBody::SingleQuery(sq) => Ok((sq, &[][..])),
+        QueryBody::Composite(ns) => match &ns.parts[..] {
+            [RegularQuery::Union(u)] => Ok((&u.single_query, &u.unions[..])),
+            // Lowering already rejects `WHEN` and local definitions.
+            _ => Err(CypherError::Unsupported("NEXT and WHEN".into())),
+        },
+        QueryBody::Standalone(_) => Err(CypherError::Unsupported("procedure calls".into())),
+        QueryBody::Show(_) => Err(CypherError::Unsupported("SHOW commands".into())),
+        _ => Err(CypherError::Unsupported("schema and admin commands".into())),
+    }
+}
+
+/// The number of HIR parts that the lowering makes from `single`.
+fn part_count(single: &SingleQuery) -> usize {
+    match &single.kind {
+        // `Unit::branch` rejects braced queries.
+        SingleQueryKind::SinglePart(_) | SingleQueryKind::Block(_) => 1,
+        SingleQueryKind::MultiPart(mp) => mp.parts.len() + 1,
+    }
+}
+
+/// The statement for `single`, a query without `UNION`. Its parts start at
+/// `next_part` in the main unit; `next_part` moves past them.
+///
+/// # Errors
+///
+/// Returns the errors of [`Unit::branch`].
+fn plain_statement(
+    main: &Unit,
+    next_part: &mut usize,
+    single: &SingleQuery,
+) -> Result<Statement, CypherError> {
+    let count = part_count(single);
+    let parts = *next_part..*next_part + count;
+    *next_part += count;
+    let branch = main.branch(0, parts, single)?;
+
+    Ok(Statement {
+        branches: vec![branch],
+        distinct: false,
+    })
+}
+
+/// The statement for `single` joined with `unions`.
+///
+/// A union is one part of the main unit, at `next_part`, that holds the
+/// branches as queries of their own. This function moves the branches out:
+/// each becomes a unit of its own, and the read-only check scans those
+/// units. `next_part` moves past the union part.
+///
+/// # Errors
+///
+/// Returns [`CypherError::InvalidQuery`] if the HIR does not line up with
+/// the AST, and the errors of [`Unit::new`] and [`Unit::branch`].
+fn union_statement(
+    units: &mut Vec<Unit>,
+    next_part: &mut usize,
+    single: &SingleQuery,
+    unions: &[Union],
+) -> Result<Statement, CypherError> {
+    let Some(Operation::Union(union)) = units[0]
+        .hir
+        .parts
+        .get_mut(*next_part)
+        .and_then(|p| p.operations.first_mut())
+    else {
+        return Err(mismatch());
+    };
+    let (branch_hirs, distinct) = (std::mem::take(&mut union.branches), union.distinct);
+    *next_part += 1;
+    if branch_hirs.len() != unions.len() + 1 {
+        return Err(mismatch());
+    }
+
+    let singles = std::iter::once(single).chain(unions.iter().map(|u| &u.single_query));
+    let mut branches = Vec::new();
+    for (sq, hir) in singles.zip(branch_hirs) {
+        let parts = 0..hir.parts.len();
+        units.push(Unit::new(hir)?);
+        let index = units.len() - 1;
+        branches.push(units[index].branch(index, parts, sq)?);
+    }
+
+    Ok(Statement { branches, distinct })
 }
 
 /// Whether `op` changes the graph. Looks into the operations of `FOREACH`

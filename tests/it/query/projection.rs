@@ -308,7 +308,7 @@ fn query_numeric_functions_handle_edge_values() {
         .unwrap();
     let row = r.rows().next().unwrap();
     assert_eq!(row.get("a"), Some(&Value::from(0.0)));
-    assert_eq!(row.get("b"), Some(&Value::from(4503599627370497.0)));
+    assert_eq!(row.get("b"), Some(&Value::from(4_503_599_627_370_497.0)));
     assert_eq!(row.get("c"), Some(&Value::from(3.0)));
     // Saturates like a Java cast, as Neo4j does.
     assert_eq!(row.get("d"), Some(&Value::from(i64::MAX)));
@@ -327,7 +327,10 @@ fn query_percentile_disc_returns_an_input_value() {
     let r = g
         .cypher("UNWIND [9007199254740993, 1] AS x RETURN percentileDisc(x, 1.0) AS p")
         .unwrap();
-    assert_eq!(column(&r, "p"), vec![Value::from(9007199254740993_i64)]);
+    assert_eq!(
+        column(&r, "p"),
+        vec![Value::from(9_007_199_254_740_993_i64)]
+    );
 }
 
 #[test]

@@ -61,10 +61,11 @@ fn assert_same<'a>(
     }
 }
 
-#[test]
-fn export_round_trips_awkward_names_and_values() {
-    let mut g = Graph::<NodeData, EdgeData>::new();
-    let a = g.add_node(node(
+/// A graph with names and values that are hard to write as Cypher: keywords,
+/// spaces, backticks, escapes, extreme numbers, and parallel and loop edges.
+fn awkward_graph() -> Graph<NodeData, EdgeData> {
+    let mut graph = Graph::<NodeData, EdgeData>::new();
+    let first = graph.add_node(node(
         &["Person", "MATCH", "with space", "back`tick"],
         props([
             (
@@ -84,38 +85,67 @@ fn export_round_trips_awkward_names_and_values() {
             ("nums", Value::List(vec![Value::from(1), Value::from(2.5)])),
         ]),
     ));
-    let b = g.add_node(node(&[], Properties::new()));
-    g.add_edge(a, b, edge("KNOWS", props([("since", Value::from(2020))])));
-    g.add_edge(a, b, edge("KNOWS", Properties::new())); // parallel
-    g.add_edge(b, b, edge("SELF LOOP", Properties::new()));
-    g.add_edge(b, a, edge("RETURN", props([("w", Value::from(0.5))])));
+    let second = graph.add_node(node(&[], Properties::new()));
+    graph.add_edge(
+        first,
+        second,
+        edge("KNOWS", props([("since", Value::from(2020))])),
+    );
+    graph.add_edge(first, second, edge("KNOWS", Properties::new())); // parallel
+    graph.add_edge(second, second, edge("SELF LOOP", Properties::new()));
+    graph.add_edge(
+        second,
+        first,
+        edge("RETURN", props([("w", Value::from(0.5))])),
+    );
 
-    let script = to_cypher_create(&g).unwrap();
+    graph
+}
+
+/// The source and target index of each edge of `graph`, in edge order.
+fn endpoints(graph: &Graph<NodeData, EdgeData>) -> Vec<(usize, usize)> {
+    graph
+        .edge_indices()
+        .map(|edge_id| {
+            let (source, target) = graph.edge_endpoints(edge_id).unwrap();
+            (source.index(), target.index())
+        })
+        .collect()
+}
+
+#[test]
+fn export_round_trips_awkward_names_and_values() {
+    let graph = awkward_graph();
+    let script = to_cypher_create(&graph).unwrap();
     let copy = build_graph_from_cypher(&script)
-        .unwrap_or_else(|e| panic!("cannot read back:\n{script}\n{e}"));
+        .unwrap_or_else(|error| panic!("cannot read back:\n{script}\n{error}"));
 
     assert_eq!(
         (copy.node_count(), copy.edge_count()),
-        (g.node_count(), g.edge_count())
+        (graph.node_count(), graph.edge_count())
     );
-    let endpoints = |graph: &Graph<NodeData, EdgeData>| -> Vec<(usize, usize)> {
+    let (ea, eb) = (endpoints(&graph), endpoints(&copy));
+    assert_same(
+        graph
+            .node_indices()
+            .map(|node_id| (&graph[node_id], copy.node_weight(node_id))),
         graph
             .edge_indices()
-            .map(|e| {
-                let (s, t) = graph.edge_endpoints(e).unwrap();
-                (s.index(), t.index())
-            })
-            .collect()
-    };
-    let (ea, eb) = (endpoints(&g), endpoints(&copy));
-    assert_same(
-        g.node_indices().map(|n| (&g[n], copy.node_weight(n))),
-        g.edge_indices().zip(copy.edge_indices()).map(|(x, y)| {
-            (
-                (ea[x.index()].0, ea[x.index()].1, &g[x]),
-                (eb[y.index()].0, eb[y.index()].1, &copy[y]),
-            )
-        }),
+            .zip(copy.edge_indices())
+            .map(|(original, read_back)| {
+                (
+                    (
+                        ea[original.index()].0,
+                        ea[original.index()].1,
+                        &graph[original],
+                    ),
+                    (
+                        eb[read_back.index()].0,
+                        eb[read_back.index()].1,
+                        &copy[read_back],
+                    ),
+                )
+            }),
     );
 }
 

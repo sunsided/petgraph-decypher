@@ -268,45 +268,66 @@ fn round_follows_the_manual_examples() {
     }
 }
 
-#[test]
-fn round_with_precision_edge_cases() {
-    let f = |expr: &str| match ok(expr) {
+/// The float that `RETURN <expr>` produces.
+///
+/// # Panics
+///
+/// Panics if the query fails or the value is not a float.
+fn float(expr: &str) -> f64 {
+    match ok(expr) {
         Value::Float(x) => x,
         other => panic!("{expr}: {other:?}"),
-    };
+    }
+}
+
+/// The type name that `valueType(<expr>)` gives.
+///
+/// # Panics
+///
+/// Panics if the query fails or the value is not a string.
+fn value_type(expr: &str) -> String {
+    match ok(&format!("valueType({expr})")) {
+        Value::String(s) => s,
+        other => panic!("{expr}: {other:?}"),
+    }
+}
+
+#[test]
+fn round_with_precision_edge_cases() {
     // Rounds the decimal form, not the slightly smaller double.
-    assert_eq!(f("round(2.675, 2)"), 2.68);
+    assert_eq!(float("round(2.675, 2)"), 2.68);
+    // Digits far below the precision.
+    assert_eq!(float("round(0.0004, 2, 'UP')"), 0.01);
+    assert_eq!(float("round(0.0004, 2)"), 0.0);
+    assert_eq!(float("round(-0.4, 0, 'DOWN')"), 0.0);
+    assert_eq!(float("round(9.99, 1)"), 10.0);
+    // Nothing to drop.
+    assert_eq!(float("round(1.5, 5)"), 1.5);
+    assert_eq!(float("round(1e300, 2)"), 1e300);
+    assert!(float("round(0.0 / 0.0, 2)").is_nan());
+    assert_eq!(float("round(1, 1)"), 1.0);
+    assert_eq!(ok("round(null, 1)"), Value::Null);
+    assert_eq!(ok("round(1.5, null)"), Value::Null);
+}
+
+#[test]
+fn round_with_precision_rejects_bad_arguments() {
     // A negative precision is an error, as in Neo4j.
-    for expr in ["round(1234, -2)", "round(1250, -2, 'HALF_EVEN')"] {
+    for expr in [
+        "round(1234, -2)",
+        "round(1250, -2, 'HALF_EVEN')",
+        "round(1.5, 1, 'SIDEWAYS')",
+    ] {
         assert!(
             matches!(value_of(expr), Err(CypherError::RuntimeError(_))),
             "{expr}"
         );
     }
-    // Digits far below the precision.
-    assert_eq!(f("round(0.0004, 2, 'UP')"), 0.01);
-    assert_eq!(f("round(0.0004, 2)"), 0.0);
-    assert_eq!(f("round(-0.4, 0, 'DOWN')"), 0.0);
-    assert_eq!(f("round(9.99, 1)"), 10.0);
-    // Nothing to drop.
-    assert_eq!(f("round(1.5, 5)"), 1.5);
-    assert_eq!(f("round(1e300, 2)"), 1e300);
-    assert!(f("round(0.0 / 0.0, 2)").is_nan());
-    assert_eq!(f("round(1, 1)"), 1.0);
-    assert_eq!(ok("round(null, 1)"), Value::Null);
-    assert_eq!(ok("round(1.5, null)"), Value::Null);
-    assert!(matches!(
-        value_of("round(1.5, 1, 'SIDEWAYS')"),
-        Err(CypherError::RuntimeError(_))
-    ));
 }
 
 #[test]
-fn value_type_names_normalized_types() {
-    let t = |expr: &str| match ok(&format!("valueType({expr})")) {
-        Value::String(s) => s,
-        other => panic!("{expr}: {other:?}"),
-    };
+fn value_type_names_normalized_scalar_and_list_types() {
+    let t = value_type;
     // The manual's example.
     assert_eq!(t("'abc'"), "STRING NOT NULL");
     assert_eq!(t("1"), "INTEGER NOT NULL");
@@ -329,6 +350,11 @@ fn value_type_names_normalized_types() {
     assert_eq!(t("[1, 'a', null]"), "LIST<STRING | INTEGER> NOT NULL");
     assert_eq!(t("[]"), "LIST<NOTHING> NOT NULL");
     assert_eq!(t("[null]"), "LIST<NULL> NOT NULL");
+}
+
+#[test]
+fn value_type_names_normalized_nested_list_types() {
+    let t = value_type;
     // Nested lists: ordered by inner type, contained types absorbed.
     assert_eq!(
         t("[[2.0], [1]]"),
@@ -346,7 +372,10 @@ fn value_type_names_normalized_types() {
         t("[[1.0, 'a'], [1]]"),
         "LIST<LIST<INTEGER NOT NULL> NOT NULL | LIST<STRING NOT NULL | FLOAT NOT NULL> NOT NULL> NOT NULL"
     );
+}
 
+#[test]
+fn value_type_names_graph_element_types() {
     let g = petgraph_decypher::build_graph_from_cypher("CREATE (:A)-[:R]->(:B)").unwrap();
     let r = g
         .cypher(
