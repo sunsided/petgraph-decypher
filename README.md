@@ -101,7 +101,7 @@ breaks or a listed one starts passing.
 graph against results recorded from Neo4j 5.26: 1292 scenarios over typical,
 edge-case and wrongly typed arguments, of which 1224 match. The 68 others are
 deliberate differences, listed in
-[`tests/conformance`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/conformance/README.md). `tests/path_oracle.rs`
+[`tests/conformance`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/conformance/README.md). `tests/it/path_oracle.rs`
 checks variable-length matches and the path functions against a reference
 breadth-first search on random graphs.
 
@@ -170,7 +170,7 @@ assert_eq!(components[0].len(), 2);
 Implement `CypherNode` / `CypherEdge` (labels, type and property access) to
 query your own weights, and `CypherNodeMut` / `CypherEdgeMut` (construction
 and updates) to mutate them. See `CustomNode` / `CustomEdge` in
-`tests/query_tests.rs`.
+`tests/it/query.rs`.
 
 ### Node and edge data
 

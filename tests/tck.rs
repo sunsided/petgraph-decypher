@@ -15,7 +15,7 @@
 //!   (the gate is then not enforced);
 //! - `TCK_VERBOSE=1`: print every failing scenario with its reason.
 
-#[path = "tck/support/mod.rs"]
+#[path = "tck/support.rs"]
 mod support;
 
 use std::path::PathBuf;

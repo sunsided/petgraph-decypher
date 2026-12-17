@@ -14,7 +14,7 @@
 //! the same gate as the TCK. Environment variables: `CONFORMANCE_FILTER`,
 //! `CONFORMANCE_VERBOSE` and `CONFORMANCE_BLESS`, as `TCK_*` for the TCK.
 
-#[path = "tck/support/mod.rs"]
+#[path = "tck/support.rs"]
 mod support;
 
 use std::collections::BTreeSet;
@@ -41,7 +41,7 @@ fn implemented_functions(root: &Path) -> BTreeSet<String> {
 }
 
 /// Functions Neo4j 5 no longer has, so that their recorded scenarios are all
-/// known failures; `tests/function_tests.rs` checks them by hand.
+/// known failures; `tests/it/functions.rs` checks them by hand.
 const NOT_IN_NEO4J: &[&str] = &["exists", "var", "varP"];
 
 /// The functions with a scenario that checks a result table and is not a
