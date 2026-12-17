@@ -22,16 +22,19 @@ impl QueryResult {
     }
 
     /// Column names in `RETURN` order.
+    #[must_use]
     pub fn columns(&self) -> &[String] {
         &self.columns
     }
 
     /// The number of rows.
+    #[must_use]
     pub fn len(&self) -> usize {
         self.rows.len()
     }
 
     /// Whether there are no rows.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -52,6 +55,7 @@ impl QueryResult {
     }
 
     /// The raw rows, each with one value per column.
+    #[must_use]
     pub fn into_rows(self) -> Vec<Vec<Value>> {
         self.rows
     }
@@ -59,12 +63,14 @@ impl QueryResult {
 
 impl<'a> Row<'a> {
     /// The value of column `name`.
+    #[must_use]
     pub fn get(&self, name: &str) -> Option<&'a Value> {
         let index = self.columns.iter().position(|c| c == name)?;
         self.values.get(index)
     }
 
     /// The values in column order.
+    #[must_use]
     pub fn values(&self) -> &'a [Value] {
         self.values
     }

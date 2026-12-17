@@ -148,7 +148,7 @@ fn build_indiana_jones_graph() -> IndyGraph {
 }
 
 fn run_query(graph: &IndyGraph, query: &str) {
-    println!("\n--- Query: {} ---", query);
+    println!("\n--- Query: {query} ---");
     match graph.cypher(query) {
         Ok(result) => {
             let rows: Vec<Vec<String>> = result
@@ -158,7 +158,7 @@ fn run_query(graph: &IndyGraph, query: &str) {
             print_table(result.columns(), &rows);
         }
         Err(err) => {
-            eprintln!("Query error: {}", err);
+            eprintln!("Query error: {err}");
         }
     }
 }
@@ -191,7 +191,7 @@ fn render(graph: &IndyGraph, value: &Value) -> String {
 }
 
 fn print_table(headers: &[String], rows: &[Vec<String>]) {
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.len()).collect();
+    let mut widths: Vec<usize> = headers.iter().map(String::len).collect();
     for row in rows {
         for (i, cell) in row.iter().enumerate() {
             if i < widths.len() {
@@ -208,13 +208,13 @@ fn print_table(headers: &[String], rows: &[Vec<String>]) {
             .join("+")
         + "+";
 
-    println!("{}", hline);
+    println!("{hline}");
     print!("|");
     for (i, h) in headers.iter().enumerate() {
         print!(" {:width$} |", h, width = widths[i]);
     }
     println!();
-    println!("{}", hline);
+    println!("{hline}");
     for row in rows {
         print!("|");
         for (i, cell) in row.iter().enumerate() {
@@ -222,5 +222,5 @@ fn print_table(headers: &[String], rows: &[Vec<String>]) {
         }
         println!();
     }
-    println!("{}", hline);
+    println!("{hline}");
 }

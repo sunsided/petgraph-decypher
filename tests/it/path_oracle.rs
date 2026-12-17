@@ -103,7 +103,7 @@ fn shortest_variable_length_match_equals_bfs_distance() {
             for t in (0..nodes).filter(|&t| t != s) {
                 let expected = bfs(&reference, s, &|x: &usize| *x == t, Limits::NONE)
                     .solution()
-                    .map(|solution| solution.len())
+                    .map(heuristic_search::Solution::len)
                     .filter(|&d| d <= MAX_HOPS);
                 let params = Parameters::from([
                     ("s".to_owned(), Value::from(s as i64)),

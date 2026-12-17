@@ -57,7 +57,7 @@ impl TckValue {
             TckValue::Int(i) => write!(out, "{i}").unwrap(),
             TckValue::Float(f) => render_float(out, *f),
             TckValue::String(s) => {
-                write!(out, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")).unwrap()
+                write!(out, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")).unwrap();
             }
             TckValue::List(items) => {
                 let mut rendered: Vec<String> =

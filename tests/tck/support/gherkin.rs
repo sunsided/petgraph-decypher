@@ -134,21 +134,18 @@ pub fn parse(source: &str) -> Result<Feature, String> {
 
         if line.starts_with('|') {
             let row = table_row(line);
-            match target {
-                Target::Examples => {
-                    let examples = feature
-                        .scenarios
-                        .last_mut()
-                        .and_then(|s| s.examples.last_mut())
-                        .ok_or(format!("line {line_no}: table outside Examples"))?;
-                    examples.rows.push(row);
-                }
-                _ => {
-                    let step = steps
-                        .and_then(|s| s.last_mut())
-                        .ok_or(format!("line {line_no}: table without a step"))?;
-                    step.table.push(row);
-                }
+            if let Target::Examples = target {
+                let examples = feature
+                    .scenarios
+                    .last_mut()
+                    .and_then(|s| s.examples.last_mut())
+                    .ok_or(format!("line {line_no}: table outside Examples"))?;
+                examples.rows.push(row);
+            } else {
+                let step = steps
+                    .and_then(|s| s.last_mut())
+                    .ok_or(format!("line {line_no}: table without a step"))?;
+                step.table.push(row);
             }
             continue;
         }

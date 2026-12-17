@@ -86,7 +86,7 @@ fn build_graph_left_directed_edge_direction() {
 
 #[test]
 fn build_graph_edge_with_properties() {
-    let g = build_graph_from_cypher(r#"CREATE (a)-[:KNOWS {since: 2020}]->(b)"#).unwrap();
+    let g = build_graph_from_cypher(r"CREATE (a)-[:KNOWS {since: 2020}]->(b)").unwrap();
     let e = g.edge_indices().next().unwrap();
     assert_eq!(g[e].properties.get("since"), Some(&Value::Integer(2020)));
 }
@@ -101,7 +101,7 @@ fn build_graph_anonymous_node() {
 
 #[test]
 fn build_graph_node_variable_data() {
-    let g = build_graph_from_cypher(r#"CREATE (n:Person:Employee {age: 30})"#).unwrap();
+    let g = build_graph_from_cypher(r"CREATE (n:Person:Employee {age: 30})").unwrap();
     let n = g.node_indices().next().unwrap();
     let data = &g[n];
     assert_eq!(data.variable.as_deref(), Some("n"));

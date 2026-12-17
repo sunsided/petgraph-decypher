@@ -19,7 +19,10 @@
 
 #[path = "conformance/cases.rs"]
 mod cases;
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "the recorder writes TCK values and does not use the value parser"
+)]
 #[path = "tck/support/value.rs"]
 mod value;
 

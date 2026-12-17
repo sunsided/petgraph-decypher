@@ -71,7 +71,7 @@ fn query_where_lt_gt() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) WHERE n.age > 25 RETURN n.name AS name ORDER BY name"#)
+        .cypher(r"MATCH (n:Person) WHERE n.age > 25 RETURN n.name AS name ORDER BY name")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Alice", "Charlie"]);
 }
@@ -93,14 +93,14 @@ fn query_where_not_eq() {
 #[test]
 fn query_where_le_ge() {
     let g = build_graph_from_cypher(
-        r#"CREATE (a:Person {age: 30})
+        r"CREATE (a:Person {age: 30})
            CREATE (b:Person {age: 25})
-           CREATE (c:Person {age: 35})"#,
+           CREATE (c:Person {age: 35})",
     )
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) WHERE n.age >= 25 AND n.age <= 30 RETURN n"#)
+        .cypher(r"MATCH (n:Person) WHERE n.age >= 25 AND n.age <= 30 RETURN n")
         .unwrap();
     assert_eq!(result.len(), 2);
 }
@@ -156,7 +156,7 @@ fn query_where_is_null() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) WHERE n.name IS NULL RETURN n.age AS age"#)
+        .cypher(r"MATCH (n:Person) WHERE n.name IS NULL RETURN n.age AS age")
         .unwrap();
     assert_eq!(column(&result, "age"), [Value::from(25)]);
 }
@@ -170,7 +170,7 @@ fn query_where_is_not_null() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) WHERE n.name IS NOT NULL RETURN n.name AS name"#)
+        .cypher(r"MATCH (n:Person) WHERE n.name IS NOT NULL RETURN n.name AS name")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Alice"]);
 }

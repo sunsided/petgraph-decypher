@@ -89,7 +89,7 @@ struct Search<'a, 'q, A: Access> {
     out: Vec<Row>,
 }
 
-impl<'q, A: Access> Executor<'q, A> {
+impl<A: Access> Executor<'_, A> {
     /// All extensions of `row` that match `pattern` and satisfy `predicates`;
     /// at most `limit` of them.
     pub(super) fn match_pattern(
