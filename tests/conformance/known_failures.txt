@@ -68,9 +68,4 @@ list.feature:[range] RETURN range(null, -2) AS v # expected TypeError should be 
 list.feature:[range] RETURN range(null, 0) AS v # expected TypeError should be raised at runtime: Invalid input for start value in function 'range()' - Expected a numeric value but got - NO_VALUE, got 1 row(s)
 list.feature:[range] RETURN range(null, 1) AS v # expected TypeError should be raised at runtime: Invalid input for start value in function 'range()' - Expected a numeric value but got - NO_VALUE, got 1 row(s)
 list.feature:[range] RETURN range(null, 5) AS v # expected TypeError should be raised at runtime: Invalid input for start value in function 'range()' - Expected a numeric value but got - NO_VALUE, got 1 row(s)
-math.feature:[round] RETURN round(-1.35, -1) AS v # expected ArgumentError should be raised at runtime: Precision argument to 'round()' cannot be negative, got 1 row(s)
-math.feature:[round] RETURN round(-2.5, -1) AS v # expected ArgumentError should be raised at runtime: Precision argument to 'round()' cannot be negative, got 1 row(s)
-math.feature:[round] RETURN round(1.25, -1) AS v # expected ArgumentError should be raised at runtime: Precision argument to 'round()' cannot be negative, got 1 row(s)
-math.feature:[round] RETURN round(2.5, -1) AS v # expected ArgumentError should be raised at runtime: Precision argument to 'round()' cannot be negative, got 1 row(s)
-math.feature:[round] RETURN round(3, -1) AS v # expected ArgumentError should be raised at runtime: Precision argument to 'round()' cannot be negative, got 1 row(s)
 string.feature:[trim] RETURN trim(42) AS v # expected SyntaxError should be raised at compile time: Type mismatch - expected String but was Integer (line 1, column 13 (offset - 12)), got error at runtime: …

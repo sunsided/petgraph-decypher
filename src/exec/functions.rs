@@ -461,6 +461,12 @@ fn round(args: &[Value]) -> Result<Value, CypherError> {
         Some(p) => int_arg("round", p)?.unwrap_or(0),
         None => 0,
     };
+    // Neo4j rejects a negative precision, in Cypher 5 and Cypher 25 alike.
+    if precision < 0 {
+        return Err(CypherError::RuntimeError(format!(
+            "round() precision cannot be negative, got {precision}"
+        )));
+    }
     let mode = match args.get(2) {
         None => None,
         Some(Value::String(m)) => Some(match m.as_str() {
@@ -495,8 +501,7 @@ fn round(args: &[Value]) -> Result<Value, CypherError> {
     }))
 }
 
-/// Rounds `x` to `precision` decimal places (tens, hundreds, … when
-/// negative). It works on the shortest decimal form of `x`, like Java's
+/// Rounds `x` to `precision` decimal places. It works on the shortest decimal form of `x`, like Java's
 /// `BigDecimal.valueOf(double)`, so `2.675` rounds to `2.68` although the
 /// nearest double is slightly below 2.675.
 fn round_decimal(x: f64, precision: i64, mode: RoundingMode) -> f64 {
