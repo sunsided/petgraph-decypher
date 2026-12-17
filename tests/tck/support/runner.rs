@@ -14,14 +14,21 @@ pub struct Scenario {
     /// `<feature path relative to features/>:<line>`, plus `#<n>` for the
     /// n-th example row of an outline.
     pub id: String,
+    /// The scenario name, with the outline placeholders of the example row filled in.
     pub name: String,
+    /// The background steps, then the scenario steps, with placeholders filled in.
     steps: Vec<Step>,
+    /// `true` if the feature, the scenario or the `Examples` block has the `@ignore` tag.
     ignored: bool,
 }
 
+/// The result of one scenario run.
 pub enum Outcome {
+    /// All steps succeeded.
     Pass,
+    /// A step failed. The message tells why.
     Fail(String),
+    /// The harness cannot run the scenario. The message tells why.
     Skip(String),
 }
 
@@ -99,6 +106,7 @@ pub fn load(features_dir: &Path, path: &Path, ids_by_name: bool) -> Vec<Scenario
     out
 }
 
+/// Returns `true` if `tags` contains the `ignore` tag.
 fn is_ignored(tags: &[String]) -> bool {
     tags.iter().any(|t| t == "ignore")
 }
@@ -124,23 +132,42 @@ pub fn run(scenario: &Scenario, graphs_dir: &Path) -> Outcome {
     Outcome::Pass
 }
 
+/// Why a step stopped the scenario.
 enum StepError {
+    /// The step failed. Becomes [`Outcome::Fail`].
     Fail(String),
+    /// The harness cannot run the step. Becomes [`Outcome::Skip`].
     Skip(String),
 }
 
+/// Returns a [`StepError::Fail`] with `message`.
+///
+/// # Errors
+///
+/// Always returns an error.
 fn fail<T>(message: impl Into<String>) -> Result<T, StepError> {
     Err(StepError::Fail(message.into()))
 }
 
+/// The state of one scenario run, from one step to the next.
 struct State {
+    /// The engine with the scenario graph.
     engine: Engine,
+    /// The parameters from `parameters are:` steps, by name.
     params: BTreeMap<String, TckValue>,
+    /// The result of the last query step. `None` until a query step runs.
     result: Option<Result<Table, ExecError>>,
+    /// The graph before the last query step. A side-effect step consumes it.
     before: Option<Snapshot>,
 }
 
 impl State {
+    /// Runs one step and updates the state.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if the step fails or has an unknown form.
+    /// Returns [`StepError::Skip`] for steps that need a test procedure.
     fn step(&mut self, step: &Step, graphs_dir: &Path) -> Result<(), StepError> {
         let text = step.text.as_str();
         let docstring = || step.docstring.as_deref().unwrap_or("");
@@ -208,12 +235,22 @@ impl State {
         fail(format!("unknown step `{text}`"))
     }
 
+    /// Runs a setup query on the engine.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if the setup query fails.
     fn setup(&mut self, query: &str) -> Result<(), StepError> {
         self.engine
             .setup(query)
             .map_err(|e| StepError::Fail(format!("setup failed: {e}")))
     }
 
+    /// Returns the table of the last query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if no query ran or the last query failed.
     fn table(&self) -> Result<&Table, StepError> {
         match &self.result {
             Some(Ok(table)) => Ok(table),
@@ -222,6 +259,14 @@ impl State {
         }
     }
 
+    /// Compares the result of the last query with an expected table.
+    ///
+    /// The first row of `expected` is the header. The column order does not matter.
+    /// Without `ordered`, the row order does not matter. With `sort_lists`, the element order in lists does not matter.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if no query ran, the query failed, or the columns or rows differ.
     fn compare(
         &self,
         expected: &[Vec<String>],
@@ -280,6 +325,13 @@ impl State {
         Ok(())
     }
 
+    /// Compares the graph change of the last query with expected side-effect counts.
+    ///
+    /// Each row of `expected` is a key such as `+nodes` and a count. A missing key expects 0.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if the query failed, a row is malformed, or a count differs.
     fn side_effects(&mut self, expected: &[Vec<String>]) -> Result<(), StepError> {
         self.table()?;
         let Some(before) = self.before.take() else {
@@ -383,6 +435,7 @@ impl State {
     }
 }
 
+/// Renders rows as `{[a | b], [c | d]}` for failure messages.
 fn render_rows(rows: &[Vec<String>]) -> String {
     let rendered: Vec<String> = rows
         .iter()

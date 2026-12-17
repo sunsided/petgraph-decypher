@@ -20,7 +20,12 @@ pub enum ExecError {
     Unsupported(String),
     /// Any other error, and whether preparing the query (compile time)
     /// rather than executing it (runtime) raised it.
-    Failed { compile: bool, error: CypherError },
+    Failed {
+        /// `true` if the error came from query preparation, `false` if it came from execution.
+        compile: bool,
+        /// The error that the engine returned.
+        error: CypherError,
+    },
 }
 
 impl std::fmt::Display for ExecError {
@@ -37,24 +42,32 @@ impl std::fmt::Display for ExecError {
 
 /// A query result: column names in order, and one map per row.
 pub struct Table {
+    /// The column names in the order of the `RETURN` clause.
     pub columns: Vec<String>,
+    /// One map per result row, from column name to value.
     pub rows: Vec<BTreeMap<String, TckValue>>,
 }
 
 /// The graph state that side effects are computed from.
 #[derive(Default)]
 pub struct Snapshot {
+    /// Identifiers `n<index>` of all nodes, from their petgraph node index.
     pub nodes: BTreeSet<String>,
+    /// Identifiers `r<index>` of all relationships, from their petgraph edge index.
     pub rels: BTreeSet<String>,
+    /// The set of distinct labels over all nodes.
     pub labels: BTreeSet<String>,
     /// `(element, key, canonical value)`.
     pub properties: BTreeSet<(String, String, String)>,
 }
 
+/// The graph type the TCK runs on. Indices stay stable across deletions.
 type TckGraph = StableGraph<NodeData, EdgeData>;
 
+/// The engine under test with the graph of one scenario.
 #[derive(Default)]
 pub struct Engine {
+    /// The graph that setup queries build and the query under test reads or changes.
     graph: TckGraph,
 }
 
@@ -114,6 +127,9 @@ impl Engine {
         snap
     }
 
+    /// Converts an engine value to a TCK value.
+    ///
+    /// Nodes, relationships and paths resolve against the current graph.
     fn convert(&self, value: &Value) -> TckValue {
         match value {
             Value::Null => TckValue::Null,
@@ -146,6 +162,9 @@ impl Engine {
         }
     }
 
+    /// Converts the node at index `n` into a TCK node.
+    ///
+    /// Returns an empty node if the graph has no node at `n`.
     fn node(&self, n: petgraph::graph::NodeIndex) -> Node {
         self.graph
             .node_weight(n)
@@ -156,6 +175,9 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Converts the relationship at index `e` into a TCK relationship.
+    ///
+    /// Returns an empty relationship if the graph has no edge at `e`.
     fn rel(&self, e: petgraph::graph::EdgeIndex) -> Rel {
         self.graph
             .edge_weight(e)
@@ -166,6 +188,7 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Converts a property map into a map of TCK values.
     fn props(&self, map: &BTreeMap<String, Value>) -> BTreeMap<String, TckValue> {
         map.iter()
             .map(|(k, v)| (k.clone(), self.convert(v)))
@@ -173,6 +196,9 @@ impl Engine {
     }
 }
 
+/// Adds one `(id, key, value)` entry to `out` for each property in `properties`.
+///
+/// The value is in its `Display` form.
 fn record(
     out: &mut BTreeSet<(String, String, String)>,
     id: &str,
@@ -183,6 +209,9 @@ fn record(
     }
 }
 
+/// Wraps a [`CypherError`] in an [`ExecError`].
+///
+/// [`CypherError::Unsupported`] becomes [`ExecError::Unsupported`]. Set `compile` if query preparation raised `e`.
 fn exec_error(e: CypherError, compile: bool) -> ExecError {
     match e {
         CypherError::Unsupported(m) => ExecError::Unsupported(m),
@@ -190,6 +219,11 @@ fn exec_error(e: CypherError, compile: bool) -> ExecError {
     }
 }
 
+/// Converts a TCK parameter value to an engine value.
+///
+/// # Errors
+///
+/// Returns [`ExecError::Unsupported`] for nodes, relationships and paths, also inside lists and maps.
 fn to_value(value: &TckValue) -> Result<Value, ExecError> {
     Ok(match value {
         TckValue::Null => Value::Null,

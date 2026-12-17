@@ -5,18 +5,23 @@ use crate::value::Value;
 /// The rows a query returns, with its column names.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct QueryResult {
+    /// Column names in `RETURN` order.
     columns: Vec<String>,
+    /// The rows in order. Each row holds one value per entry of `columns`.
     rows: Vec<Vec<Value>>,
 }
 
 /// One row of a [`QueryResult`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Row<'a> {
+    /// The column names of the [`QueryResult`] this row belongs to.
     columns: &'a [String],
+    /// The values of this row, in the order of `columns`.
     values: &'a [Value],
 }
 
 impl QueryResult {
+    /// Wraps `rows`. Each row must hold one value per entry of `columns`.
     pub(crate) fn new(columns: Vec<String>, rows: Vec<Vec<Value>>) -> Self {
         Self { columns, rows }
     }

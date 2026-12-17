@@ -17,7 +17,9 @@ use crate::value::{Properties, Value};
 /// A node or relationship being updated.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum Element {
+    /// A node of the graph.
     Node(NodeIndex),
+    /// A relationship of the graph.
     Edge(EdgeIndex),
 }
 
@@ -27,14 +29,31 @@ pub(crate) enum Element {
 /// [`Query::execute`]: crate::Query::execute
 /// [`Query::execute_mut`]: crate::Query::execute_mut
 pub(crate) trait Access {
+    /// The graph type that the executor reads.
     type G: CypherGraph;
+
+    /// The graph, for reads.
     fn graph(&self) -> &Self::G;
+
+    /// Adds a node with `labels` and `properties`. `variable` is the name of
+    /// the pattern variable that binds the node, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
     fn create_node(
         &mut self,
         variable: Option<&str>,
         labels: Vec<String>,
         properties: Properties,
     ) -> Result<NodeIndex>;
+
+    /// Adds a relationship of type `rel_type` from `source` to `target`.
+    /// `variable` is the name of the pattern variable that binds it, if any.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
     fn create_edge(
         &mut self,
         variable: Option<&str>,
@@ -43,24 +62,63 @@ pub(crate) trait Access {
         rel_type: String,
         properties: Properties,
     ) -> Result<EdgeIndex>;
+
+    /// Sets the property `key` of `element` to `value`. The caller checks
+    /// that `value` can be stored. A `null` value removes the property.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn set_property(&mut self, element: Element, key: &str, value: Value) -> Result<()>;
+
+    /// Removes all properties of `element`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn clear_properties(&mut self, element: Element) -> Result<()>;
+
+    /// Adds `label` to `node` when `present` is true, and removes it when
+    /// `present` is false.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
+    /// Returns [`CypherError::RuntimeError`] when `node` does not exist.
     fn set_label(&mut self, node: NodeIndex, label: &str, present: bool) -> Result<()>;
+
+    /// Removes `nodes` and `edges` from the graph, after the query has
+    /// succeeded. The changes before it can no longer be rolled back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the access is read-only.
     fn remove(&mut self, nodes: Vec<NodeIndex>, edges: Vec<EdgeIndex>) -> Result<()>;
+
     /// Reverts every change made so far, after a failed query.
     fn rollback(&mut self);
 }
 
-pub(crate) struct ReadOnly<'g, G>(pub &'g G);
+/// Read access: every change fails with [`CypherError::InvalidQuery`].
+pub(crate) struct ReadOnly<'g, G>(
+    /// The graph that the query reads.
+    pub &'g G,
+);
 
 /// Write access that logs how to undo each change, so a query that fails
 /// leaves the graph as it was.
 pub(crate) struct ReadWrite<'g, G> {
+    /// The graph that the query reads and changes.
     graph: &'g mut G,
+    /// The inverse of each change since the start of the query, oldest
+    /// first. [`Access::remove`] clears it.
     undo: Vec<Undo>,
 }
 
 impl<'g, G> ReadWrite<'g, G> {
+    /// Write access to `graph`, with an empty undo log.
     pub(crate) fn new(graph: &'g mut G) -> Self {
         Self {
             graph,
@@ -71,14 +129,24 @@ impl<'g, G> ReadWrite<'g, G> {
 
 /// The inverse of one change.
 enum Undo {
+    /// A created node: rollback removes it.
     Node(NodeIndex),
+    /// A created relationship: rollback removes it.
     Edge(EdgeIndex),
+    /// The old value of one property, or `None` when the property was not
+    /// set.
     Property(Element, String, Option<Value>),
+    /// All properties of an element before [`Access::clear_properties`].
     Properties(Element, Properties),
     /// The labels of a node before a label change, in their order.
     Labels(NodeIndex, Vec<String>),
 }
 
+/// The error of every change through [`ReadOnly`].
+///
+/// # Errors
+///
+/// Always returns [`CypherError::InvalidQuery`].
 fn read_only<T>() -> Result<T> {
     Err(CypherError::InvalidQuery(
         "the query modifies the graph; run it with a mutable graph".into(),
@@ -126,11 +194,17 @@ impl<G: CypherGraph> Access for ReadOnly<'_, G> {
     fn rollback(&mut self) {}
 }
 
+/// The error for an element that is not in the graph.
 fn missing(element: Element) -> CypherError {
     CypherError::RuntimeError(format!("{element:?} does not exist"))
 }
 
 impl<G: CypherGraphMut> ReadWrite<'_, G> {
+    /// A copy of all properties of `element`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn properties_of(&self, element: Element) -> Result<Properties> {
         let collect = |it: &mut dyn Iterator<Item = (&str, &Value)>| -> Properties {
             it.map(|(k, v)| (k.to_owned(), v.clone())).collect()
@@ -142,6 +216,12 @@ impl<G: CypherGraphMut> ReadWrite<'_, G> {
         .ok_or(missing(element))
     }
 
+    /// The value of the property `key` of `element`; `None` when it is not
+    /// set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn property_of(&self, element: Element, key: &str) -> Result<Option<Value>> {
         match element {
             Element::Node(n) => self.graph.node(n).map(|w| w.property(key).cloned()),
@@ -150,6 +230,11 @@ impl<G: CypherGraphMut> ReadWrite<'_, G> {
         .ok_or(missing(element))
     }
 
+    /// Sets a property without an undo entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn write_property(&mut self, element: Element, key: &str, value: Value) -> Result<()> {
         match element {
             Element::Node(n) => self
@@ -166,6 +251,11 @@ impl<G: CypherGraphMut> ReadWrite<'_, G> {
         Ok(())
     }
 
+    /// Adds or removes a label without an undo entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when `node` does not exist.
     fn write_label(&mut self, node: NodeIndex, label: &str, present: bool) -> Result<()> {
         let weight = self
             .graph
@@ -199,6 +289,11 @@ impl<G: CypherGraphMut> ReadWrite<'_, G> {
         Ok(())
     }
 
+    /// Removes all properties of `element` without an undo entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when `element` does not exist.
     fn write_clear(&mut self, element: Element) -> Result<()> {
         match element {
             Element::Node(n) => self
@@ -460,11 +555,14 @@ impl<'q, A: Access> Executor<'q, A> {
         &q.hir.arenas.bindings.get(b).name
     }
 
+    /// The name of a property key of the current unit, borrowed from the
+    /// query.
     fn key(&self, key: decypher::hir::arena::PropertyKeyId) -> &'q str {
         let q: &'q Unit = self.q;
         &q.keys[key.0]
     }
 
+    /// The name of a label of the current unit, borrowed from the query.
     fn label(&self, label: decypher::hir::arena::LabelId) -> &'q str {
         let q: &'q Unit = self.q;
         &q.labels[label.0]
@@ -531,6 +629,13 @@ impl<'q, A: Access> Executor<'q, A> {
         Ok(matches)
     }
 
+    /// The element that `SET` / `REMOVE` (`clause`) changes. `None` for
+    /// `null`: Cypher skips the item then.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] when `value` is not a node, a
+    /// relationship or `null`.
     fn element(&self, value: Value, clause: &str) -> Result<Option<Element>> {
         match value {
             Value::Null => Ok(None),
@@ -543,6 +648,12 @@ impl<'q, A: Access> Executor<'q, A> {
         }
     }
 
+    /// Sets one property after it checks that `value` can be stored.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] when `value` cannot be a
+    /// property value, and any error of [`Access::set_property`].
     fn set_value(&mut self, element: Element, key: &str, value: Value) -> Result<()> {
         if !value.is_property_value() {
             return Err(CypherError::TypeMismatch(format!(
@@ -567,6 +678,16 @@ impl<'q, A: Access> Executor<'q, A> {
         }
     }
 
+    /// Applies the `SET` items to the elements in `row`, in order. A `null`
+    /// target skips its item. `SET n = map` replaces all properties; `SET n
+    /// += map` adds to them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when a target is not a property.
+    /// Returns [`CypherError::TypeMismatch`] for a target that is not a node
+    /// or a relationship, a value that cannot be stored, or a bad key or
+    /// label. Returns any error of the [`Access`].
     pub(super) fn set_items(&mut self, items: &[SetItem], row: &Row) -> Result<()> {
         for item in items {
             match item {
@@ -645,6 +766,15 @@ impl<'q, A: Access> Executor<'q, A> {
         Ok(())
     }
 
+    /// Applies the `REMOVE` items to the elements in `row`, in order. A
+    /// `null` target skips its item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when a target is not a property.
+    /// Returns [`CypherError::TypeMismatch`] for a target that is not a node
+    /// or a relationship, or a bad key or label. Returns any error of the
+    /// [`Access`].
     pub(super) fn remove_items(&mut self, items: &[RemoveItem], row: &Row) -> Result<()> {
         for item in items {
             match item {

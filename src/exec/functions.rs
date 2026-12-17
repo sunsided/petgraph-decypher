@@ -10,102 +10,195 @@ use crate::value::{Value, format_float};
 /// A function the engine implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Function {
+    /// A function on single values, evaluated once per row.
     Scalar(Scalar),
+    /// A function that folds the values of a group into one value.
     Aggregate(Aggregate),
 }
 
+/// An aggregate function.
+///
+/// All aggregates ignore `null` values. [`Accumulator`] computes them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Aggregate {
+    /// `count(x)`: the number of non-null values. `count(*)` counts every row.
     Count,
+    /// `sum(x)`: an integer for integer input, else a float. `0` for no values.
     Sum,
+    /// `avg(x)`: the arithmetic mean as a float. `null` for no values.
     Avg,
+    /// `min(x)`: the smallest value in Cypher order. `null` for no values.
     Min,
+    /// `max(x)`: the largest value in Cypher order. `null` for no values.
     Max,
+    /// `collect(x)`: a list of the non-null values, in input order.
     Collect,
+    /// `stDev(x)`: the sample standard deviation (divides by n - 1).
     StDev,
+    /// `stDevP(x)`: the population standard deviation (divides by n).
     StDevP,
+    /// `var(x)`: the sample variance (divides by n - 1).
     Var,
+    /// `varP(x)`: the population variance (divides by n).
     VarP,
+    /// `percentileCont(x, p)`: the percentile `p`, interpolated linearly between two values.
     PercentileCont,
+    /// `percentileDisc(x, p)`: the percentile `p`, as the nearest input value.
     PercentileDisc,
 }
 
+/// A scalar function.
+///
+/// Most of these return `null` for a `null` argument. [`call`] evaluates them. The
+/// executor evaluates the functions on graph elements and `timestamp()`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Scalar {
     // Graph elements and paths, evaluated by the executor.
+    /// `exists(x)`: whether `x` is not `null`, or whether a pattern `x` matches.
     Exists,
+    /// `id(x)`: the internal index of a node or relationship.
     Id,
+    /// `labels(n)`: the labels of a node.
     Labels,
+    /// `type(r)`: the type of a relationship.
     Type,
+    /// `properties(x)`: the properties of a node, relationship or map, as a map.
     Properties,
+    /// `keys(x)`: the property keys of a node, relationship or map.
     Keys,
+    /// `startNode(r)`: the start node of a relationship.
     StartNode,
+    /// `endNode(r)`: the end node of a relationship.
     EndNode,
+    /// `nodes(p)`: the nodes of a path.
     Nodes,
+    /// `relationships(p)`: the relationships of a path.
     Relationships,
+    /// `length(x)`: the number of relationships in a path, or `size(x)` for a string or list.
     Length,
     // Values.
+    /// `coalesce(x, …)`: the first non-null argument, or `null`.
     Coalesce,
+    /// `size(x)`: the number of elements of a list, or of characters of a string.
     Size,
+    /// `head(l)`: the first element of a list, or `null` for an empty list.
     Head,
+    /// `last(l)`: the last element of a list, or `null` for an empty list.
     Last,
+    /// `tail(l)`: the list without its first element.
     Tail,
+    /// `range(start, end[, step])`: the integers from `start` to `end`, both included.
     Range,
+    /// `reverse(x)`: a list or a string in reverse order.
     Reverse,
+    /// `toBoolean(x)`: a boolean from a boolean, string or integer. `null` for an unknown string.
     ToBoolean,
+    /// `toInteger(x)`: an integer from a number, boolean or string. `null` for an unknown string.
     ToInteger,
+    /// `toFloat(x)`: a float from a number or string. `null` for an unknown string.
     ToFloat,
+    /// `toString(x)`: the string form of a string, number or boolean.
     ToString,
+    /// `toUpper(s)`: the string in upper case. `upper(s)` is an alias.
     ToUpper,
+    /// `toLower(s)`: the string in lower case. `lower(s)` is an alias.
     ToLower,
+    /// `trim(s[, chars])`: the string without leading and trailing whitespace or `chars`.
     Trim,
+    /// `lTrim(s[, chars])`: the string without leading whitespace or `chars`.
     LTrim,
+    /// `rTrim(s[, chars])`: the string without trailing whitespace or `chars`.
     RTrim,
+    /// `substring(s, start[, length])`: a part of the string, in characters from index 0.
     Substring,
+    /// `left(s, n)`: the first `n` characters of the string.
     Left,
+    /// `right(s, n)`: the last `n` characters of the string.
     Right,
+    /// `replace(s, from, to)`: the string with every `from` replaced by `to`.
     Replace,
+    /// `split(s, delimiter)`: the parts of the string between the delimiters, as a list.
     Split,
+    /// `abs(x)`: the absolute value of a number.
     Abs,
+    /// `ceil(x)`: the smallest integral float not less than `x`.
     Ceil,
+    /// `floor(x)`: the largest integral float not greater than `x`.
     Floor,
+    /// `round(x[, precision[, mode]])`: the number rounded to `precision` decimal places.
     Round,
+    /// `sign(x)`: the sign of a number as `-1`, `0` or `1`.
     Sign,
+    /// `sqrt(x)`: the square root.
     Sqrt,
+    /// `exp(x)`: `e` raised to the power `x`.
     Exp,
+    /// `log(x)`: the natural logarithm.
     Log,
+    /// `log10(x)`: the base-10 logarithm.
     Log10,
+    /// `e()`: Euler's number.
     E,
+    /// `pi()`: the number pi.
     Pi,
+    /// `sin(x)`: the sine of an angle in radians.
     Sin,
+    /// `cos(x)`: the cosine of an angle in radians.
     Cos,
+    /// `tan(x)`: the tangent of an angle in radians.
     Tan,
+    /// `cot(x)`: the cotangent of an angle in radians.
     Cot,
+    /// `asin(x)`: the arcsine, in radians.
     Asin,
+    /// `acos(x)`: the arccosine, in radians.
     Acos,
+    /// `atan(x)`: the arctangent, in radians.
     Atan,
+    /// `atan2(y, x)`: the arctangent of `y / x` in radians, with the quadrant from both signs.
     Atan2,
+    /// `degrees(x)`: radians converted to degrees.
     Degrees,
+    /// `radians(x)`: degrees converted to radians.
     Radians,
+    /// `haversin(x)`: half the versine of `x`, `(1 - cos(x)) / 2`.
     Haversin,
+    /// `rand()`: a random float in `[0, 1)`.
     Rand,
+    /// `toBooleanOrNull(x)`: like `toBoolean`, but `null` for an unsupported type.
     ToBooleanOrNull,
+    /// `toIntegerOrNull(x)`: like `toInteger`, but `null` for an unsupported type.
     ToIntegerOrNull,
+    /// `toFloatOrNull(x)`: like `toFloat`, but `null` for an unsupported type.
     ToFloatOrNull,
+    /// `toStringOrNull(x)`: like `toString`, but `null` for an unsupported type.
     ToStringOrNull,
+    /// `toBooleanList(l)`: each element through `toBooleanOrNull`.
     ToBooleanList,
+    /// `toIntegerList(l)`: each element through `toIntegerOrNull`.
     ToIntegerList,
+    /// `toFloatList(l)`: each element through `toFloatOrNull`.
     ToFloatList,
+    /// `toStringList(l)`: each element through `toStringOrNull`.
     ToStringList,
+    /// `isEmpty(x)`: whether a list, map or string is empty.
     IsEmpty,
+    /// `isNaN(x)`: whether a number is NaN. Always `false` for an integer.
     IsNaN,
+    /// `char_length(s)`: the number of characters. `character_length(s)` is an alias.
     CharLength,
+    /// `nullIf(a, b)`: `null` when `a` equals `b`, else `a`.
     NullIf,
+    /// `btrim(s[, chars])`: like `trim`, the string without whitespace or `chars` on both ends.
     BTrim,
+    /// `elementId(x)`: a string ID of a node or relationship, e.g. `node:3`.
     ElementId,
+    /// `randomUUID()`: a random version 4 UUID, as a string.
     RandomUuid,
+    /// `valueType(x)`: the GQL type of the value, e.g. `INTEGER NOT NULL`.
     ValueType,
     // Evaluated by the executor: fixed for the whole query.
+    /// `timestamp()`: the milliseconds since the Unix epoch, fixed for the whole query.
     Timestamp,
 }
 
@@ -188,6 +281,7 @@ const SCALARS: &[(&str, Scalar)] = &[
     ("timestamp", Scalar::Timestamp),
 ];
 
+/// Aggregate functions by their Cypher name.
 const AGGREGATES: &[(&str, Aggregate)] = &[
     ("count", Aggregate::Count),
     ("sum", Aggregate::Sum),
@@ -203,6 +297,7 @@ const AGGREGATES: &[(&str, Aggregate)] = &[
     ("percentileDisc", Aggregate::PercentileDisc),
 ];
 
+/// Finds the function for `name` in `table`, ignoring ASCII case like Cypher does.
 fn lookup<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     table
         .iter()
@@ -236,6 +331,7 @@ impl Aggregate {
         }
     }
 
+    /// Whether the aggregate takes a second argument, the percentile.
     fn is_percentile(self) -> bool {
         matches!(self, Aggregate::PercentileCont | Aggregate::PercentileDisc)
     }
@@ -261,6 +357,7 @@ impl Function {
     }
 }
 
+/// The error for a `function` call with an argument of the wrong type.
 fn type_error(function: &str, value: &Value) -> CypherError {
     CypherError::TypeMismatch(format!(
         "{function}() does not accept {}",
@@ -268,6 +365,11 @@ fn type_error(function: &str, value: &Value) -> CypherError {
     ))
 }
 
+/// Checks that `function` got exactly `n` arguments.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for any other argument count.
 fn arity(function: &str, args: &[Value], n: usize) -> Result<(), CypherError> {
     if args.len() == n {
         Ok(())
@@ -301,6 +403,13 @@ fn parse_float(s: &str) -> Option<f64> {
     s.parse().ok()
 }
 
+/// Reads an integer argument of `function`. A float with no fractional part also counts.
+///
+/// # Errors
+///
+/// [`CypherError::RuntimeError`] for a float out of the `i64` range,
+/// and [`CypherError::TypeMismatch`] for any other type.
+/// A `null` argument gives `Ok(None)`.
 fn int_arg(function: &str, value: &Value) -> Result<Option<i64>, CypherError> {
     match value {
         Value::Null => Ok(None),
@@ -312,6 +421,14 @@ fn int_arg(function: &str, value: &Value) -> Result<Option<i64>, CypherError> {
     }
 }
 
+/// Applies the float function `f` to the single numeric argument of `name`.
+///
+/// An integer argument converts to a float first. A `null` argument gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a number.
 fn float_fn(name: &str, args: &[Value], f: impl Fn(f64) -> f64) -> Result<Value, CypherError> {
     arity(name, args, 1)?;
     match &args[0] {
@@ -323,6 +440,14 @@ fn float_fn(name: &str, args: &[Value], f: impl Fn(f64) -> f64) -> Result<Value,
     }
 }
 
+/// Applies the string function `f` to the single string argument of `name`.
+///
+/// A `null` argument gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a string.
 fn string_fn(name: &str, args: &[Value], f: impl Fn(&str) -> String) -> Result<Value, CypherError> {
     arity(name, args, 1)?;
     match &args[0] {
@@ -972,17 +1097,22 @@ fn random_uuid() -> String {
 
 /// The running state of one aggregate over one group.
 pub(crate) struct Accumulator {
+    /// The aggregate to compute.
     function: Aggregate,
+    /// Whether `DISTINCT` applies, so each value counts only once.
     distinct: bool,
+    /// The accepted non-null values, in input order. Stays empty for [`Aggregate::Count`].
     values: Vec<Value>,
     /// The values seen so far, for `DISTINCT`.
     seen: BTreeSet<Ordered>,
+    /// The number of accepted values, or of rows for `count(*)`.
     count: i64,
     /// The second argument of `percentileCont` / `percentileDisc`.
     percentile: Option<Value>,
 }
 
 impl Accumulator {
+    /// Starts an empty accumulator for `function`.
     pub(crate) fn new(function: Aggregate, distinct: bool) -> Self {
         Self {
             function,
@@ -1018,6 +1148,13 @@ impl Accumulator {
         }
     }
 
+    /// Computes the result of the aggregate over all added rows.
+    ///
+    /// # Errors
+    ///
+    /// [`CypherError::TypeMismatch`] for a non-numeric value in a numeric aggregate.
+    /// [`CypherError::RuntimeError`] for an integer overflow in `sum`, or for a percentile
+    /// outside `0.0..=1.0`.
     pub(crate) fn finish(self) -> Result<Value, CypherError> {
         use Aggregate as A;
         let numbers = |name: &str| {

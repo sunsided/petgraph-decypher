@@ -162,6 +162,7 @@ impl CypherEdgeMut for EdgeData {
     }
 }
 
+/// Sets `key` to `value`. A `null` value removes the key, as in Cypher.
 fn set(properties: &mut Properties, key: &str, value: Value) {
     if value.is_null() {
         properties.remove(key);

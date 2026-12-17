@@ -8,14 +8,23 @@ use crate::value::Value;
 /// `LIST<…>` (ordered by inner type), then `PATH`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 enum Type {
+    /// `BOOLEAN`.
     Boolean,
+    /// `STRING`.
     String,
+    /// `INTEGER`.
     Integer,
+    /// `FLOAT`.
     Float,
+    /// `NODE`.
     Node,
+    /// `RELATIONSHIP`.
     Relationship,
+    /// `MAP`.
     Map,
+    /// `LIST<…>`, with the normalized element type of the list.
     List(Inner),
+    /// `PATH`.
     Path,
 }
 
@@ -24,7 +33,13 @@ enum Type {
 /// when nullable.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Inner {
+    /// The members of the union, sorted and without duplicates.
+    ///
+    /// No member lies within another member: [`Inner::of`] removes such members.
     types: Vec<Type>,
+    /// Whether the list holds a `null`.
+    ///
+    /// When `false`, every member renders with `NOT NULL`.
     nullable: bool,
 }
 
@@ -58,6 +73,9 @@ impl Inner {
                 .all(|t| other.types.iter().any(|u| t.within(u)))
     }
 
+    /// Appends the element type to `out`, e.g. `INTEGER NOT NULL | STRING NOT NULL`.
+    ///
+    /// An empty union renders as `NULL` when nullable, else as `NOTHING`.
     fn render(&self, out: &mut String) {
         if self.types.is_empty() {
             out.push_str(if self.nullable { "NULL" } else { "NOTHING" });
@@ -116,6 +134,9 @@ impl Type {
         })
     }
 
+    /// Whether every value of `self` is a value of `other`.
+    ///
+    /// Only list types can lie within a different type. All other types lie only within themselves.
     fn within(&self, other: &Type) -> bool {
         match (self, other) {
             (Type::List(a), Type::List(b)) => a.within(b),
@@ -123,6 +144,7 @@ impl Type {
         }
     }
 
+    /// Appends the GQL name of the type to `out`, without the `NOT NULL` suffix.
     fn render(&self, out: &mut String) {
         out.push_str(match self {
             Type::Boolean => "BOOLEAN",

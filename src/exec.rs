@@ -36,6 +36,8 @@ pub(crate) use mutate::{Access, ReadOnly, ReadWrite};
 /// The slots share their values, so a copy of a row (one per `UNWIND` item or
 /// match) copies pointers and not the lists and maps in the row.
 pub(crate) type Row = Vec<Option<Rc<Value>>>;
+
+/// The result of every fallible step of the executor.
 type Result<T> = std::result::Result<T, CypherError>;
 
 /// The value of `binding` in `row`; `null` when it is unbound.
@@ -48,10 +50,17 @@ pub(crate) fn bound(row: &Row, binding: BindingId) -> Value {
 /// Query parameters by name (without the leading `$`).
 pub type Parameters = std::collections::HashMap<String, Value>;
 
+/// Runs one prepared query on a graph through an [`Access`].
+///
+/// The executor holds the state of one run: parameter values, the unit that
+/// expressions resolve against, and the elements that `DELETE` marks. It
+/// lives for one call of [`Executor::run`] only.
 pub(crate) struct Executor<'q, A: Access> {
+    /// The prepared query: its units and its statements.
     query: &'q Query,
     /// The unit (HIR arenas and names) of the branch being executed.
     q: &'q Unit,
+    /// The graph, and the undo log of the changes to it.
     access: A,
     /// Parameter values per unit, indexed by its `ParameterId`s.
     unit_params: Vec<Vec<Value>>,
@@ -59,7 +68,11 @@ pub(crate) struct Executor<'q, A: Access> {
     unit: usize,
     /// Row width of `q`: its number of bindings.
     slots: usize,
+    /// Nodes that `DELETE` marks. [`Executor::apply_deletes`] removes them
+    /// after the last statement; until then, the search skips them.
     deleted_nodes: HashSet<NodeIndex>,
+    /// Relationships that `DELETE` marks, or that `DETACH DELETE` marks with
+    /// their nodes. Removed together with [`Executor::deleted_nodes`].
     deleted_edges: HashSet<EdgeIndex>,
     /// When the query started, in milliseconds since the Unix epoch:
     /// `timestamp()` returns the same value for the whole query.
@@ -68,6 +81,15 @@ pub(crate) struct Executor<'q, A: Access> {
 
 impl<'q, A: Access> Executor<'q, A> {
     /// Runs every statement; the result is the last statement's.
+    ///
+    /// On an error, the executor rolls back every change through
+    /// [`Access::rollback`], so the graph stays as it was.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when a parameter of the query
+    /// has no value in `params`. Returns any error of a statement or of the
+    /// deferred deletes.
     pub(crate) fn run(query: &'q Query, access: A, params: &Parameters) -> Result<QueryResult> {
         let unit_params = query
             .units
@@ -118,6 +140,9 @@ impl<'q, A: Access> Executor<'q, A> {
         &self.unit_params[self.unit][id.0]
     }
 
+    /// Runs the statements in order and applies the deferred deletes at the
+    /// end. Each statement concatenates the rows of its `UNION` branches.
+    /// Only the last statement gives the result.
     fn run_statements(&mut self) -> Result<QueryResult> {
         let mut result = QueryResult::default();
         for statement in &self.query.statements {
@@ -139,6 +164,9 @@ impl<'q, A: Access> Executor<'q, A> {
         Ok(result)
     }
 
+    /// Runs the query parts of one `UNION` branch, starting from one empty
+    /// row. Returns the output columns of each row, or no rows when the
+    /// branch has no `RETURN`.
     fn run_branch(&mut self, branch: &Branch) -> Result<Vec<Vec<Value>>> {
         self.enter_unit(branch.unit);
         let mut rows = vec![vec![None; self.slots]];
@@ -342,6 +370,12 @@ impl<'q, A: Access> Executor<'q, A> {
         Ok(out)
     }
 
+    /// Groups `rows` by the grouping keys and feeds each group's
+    /// accumulators. Each group gives one new row with only the keys and the
+    /// aggregates bound.
+    ///
+    /// Without grouping keys, no input rows still give one row (for example,
+    /// `count(*)` is 0). With grouping keys, no input rows give no rows.
     fn aggregate(&self, a: &decypher::hir::ops::AggregateOp, rows: Vec<Row>) -> Result<Vec<Row>> {
         let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
         let mut index: BTreeMap<Ordered, usize> = BTreeMap::new();
@@ -447,18 +481,26 @@ impl<'q, A: Access> Executor<'q, A> {
         }
     }
 
+    /// The graph that the query reads.
     fn graph(&self) -> &A::G {
         self.access.graph()
     }
 
+    /// Whether `node` is not marked for deletion by this query.
     pub(crate) fn node_alive(&self, node: NodeIndex) -> bool {
         !self.deleted_nodes.contains(&node)
     }
 
+    /// Whether `edge` is not marked for deletion by this query.
     pub(crate) fn edge_alive(&self, edge: EdgeIndex) -> bool {
         !self.deleted_edges.contains(&edge)
     }
 
+    /// Marks the elements of `value` for deletion; `null` deletes nothing.
+    ///
+    /// A path marks all of its relationships and nodes. With `detach`, a
+    /// node also marks all of its relationships. The graph does not change
+    /// until [`Executor::apply_deletes`].
     fn delete(&mut self, value: Value, detach: bool) -> Result<()> {
         match value {
             Value::Null => Ok(()),

@@ -5,6 +5,7 @@ use petgraph_decypher::{
     EdgeData, NodeData, PetgraphCypher, PetgraphCypherMut, Value, build_graph_from_cypher,
 };
 
+/// The graph type of the example: a directed `petgraph::Graph` with engine node and edge data.
 type IndyGraph = petgraph::Graph<NodeData, EdgeData>;
 
 fn main() {
@@ -58,6 +59,11 @@ fn main() {
     );
 }
 
+/// Builds the example graph of actors, roles, artifacts and movies from one `CREATE` script.
+///
+/// # Panics
+///
+/// Panics if the engine rejects the script.
 fn build_indiana_jones_graph() -> IndyGraph {
     build_graph_from_cypher(
         r#"
@@ -147,6 +153,9 @@ fn build_indiana_jones_graph() -> IndyGraph {
     .expect("failed to build graph")
 }
 
+/// Runs `query` read-only on `graph` and prints the result as a table.
+///
+/// Prints the error to standard error if the query fails.
 fn run_query(graph: &IndyGraph, query: &str) {
     println!("\n--- Query: {query} ---");
     match graph.cypher(query) {
@@ -190,6 +199,11 @@ fn render(graph: &IndyGraph, value: &Value) -> String {
     }
 }
 
+/// Prints `headers` and `rows` as an ASCII table with columns padded to the widest cell.
+///
+/// # Panics
+///
+/// Panics if a row has more cells than `headers`.
 fn print_table(headers: &[String], rows: &[Vec<String>]) {
     let mut widths: Vec<usize> = headers.iter().map(String::len).collect();
     for row in rows {

@@ -38,24 +38,37 @@ pub struct Query {
     /// The lowered query and, after it, one unit per `UNION` branch: each
     /// has its own HIR arenas.
     pub(crate) units: Vec<Unit>,
+    /// The `;`-separated statements in source order. The executor runs them
+    /// all and returns the rows of the last one.
     pub(crate) statements: Vec<Statement>,
+    /// `true` if no operation in any unit creates, merges, sets, removes or
+    /// deletes.
     read_only: bool,
 }
 
 /// A lowered query with its interned names resolved once.
 #[derive(Debug, Clone)]
 pub(crate) struct Unit {
+    /// The lowered query. Its arenas own the ids that the vectors below
+    /// resolve.
     pub hir: HirQuery,
+    /// Label names, indexed by their interned id.
     pub labels: Vec<String>,
+    /// Relationship type names, indexed by their interned id.
     pub rel_types: Vec<String>,
+    /// Property keys, indexed by their interned id.
     pub keys: Vec<String>,
+    /// Parameter names without `$`, indexed by their interned id.
     pub parameters: Vec<String>,
+    /// The resolved functions, indexed by the interned id of their name.
     pub functions: Vec<Function>,
 }
 
 /// One `;`-separated statement: one branch, or several joined by `UNION`.
 #[derive(Debug, Clone)]
 pub(crate) struct Statement {
+    /// The `UNION` branches in source order. Never empty; a statement
+    /// without `UNION` has one branch.
     pub branches: Vec<Branch>,
     /// `UNION` (deduplicating) rather than `UNION ALL`.
     pub distinct: bool,
@@ -64,8 +77,12 @@ pub(crate) struct Statement {
 /// A single query: a run of parts of one unit and the columns it returns.
 #[derive(Debug, Clone)]
 pub(crate) struct Branch {
+    /// Index into [`Query::units`] of the unit that holds the parts.
     pub unit: usize,
+    /// The parts of the unit's HIR that make up this branch. Never empty,
+    /// and always in bounds.
     pub parts: Range<usize>,
+    /// The column names, one per entry of `outputs`.
     pub columns: Vec<String>,
     /// The binding holding each column.
     pub outputs: Vec<BindingId>,
@@ -73,11 +90,19 @@ pub(crate) struct Branch {
     pub returns: bool,
 }
 
+/// The error for HIR parts that do not line up with the statements of the
+/// AST. Only a change in decypher's lowering causes it.
 fn mismatch() -> CypherError {
     CypherError::InvalidQuery("query parts do not match the parsed query".into())
 }
 
 impl Unit {
+    /// Wraps `hir` and resolves its interned names and functions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::Unsupported`] if the query calls a function
+    /// that this crate does not implement.
     fn new(hir: HirQuery) -> Result<Self, CypherError> {
         let functions = names(&hir.arenas.functions)
             .iter()
@@ -132,6 +157,20 @@ impl Unit {
 
 impl Query {
     /// Parses and analyzes `text`.
+    ///
+    /// `text` can hold several statements separated by `;`. Each statement
+    /// can join several queries with `UNION` or `UNION ALL`.
+    ///
+    /// # Errors
+    ///
+    /// - [`CypherError::ParseError`] if `text` is not valid Cypher syntax.
+    /// - [`CypherError::InvalidQuery`] if the semantic analysis rejects the
+    ///   query, for example for an unresolved variable or an unknown function
+    ///   signature.
+    /// - [`CypherError::Unsupported`] if the query uses a feature that this
+    ///   crate does not execute: a function it does not implement, `EXPLAIN`,
+    ///   `PROFILE`, braced queries, `NEXT`, `WHEN`, procedure calls, `SHOW`,
+    ///   or schema and admin commands.
     pub fn new(text: &str) -> Result<Self, CypherError> {
         let cst = decypher::parse_cst(text);
         let ast = decypher::parse(cst).map_err(|e| CypherError::ParseError(e.to_string()))?;
@@ -240,7 +279,7 @@ impl Query {
         })
     }
 
-    /// Whether executing the query can change the graph.
+    /// Whether the query only reads the graph: `false` if any clause can change it.
     #[must_use]
     pub fn is_read_only(&self) -> bool {
         self.read_only
@@ -267,6 +306,8 @@ impl std::str::FromStr for Query {
     }
 }
 
+/// Whether `op` changes the graph. Looks into the operations of `FOREACH`
+/// and into every `UNION` branch.
 fn mutates(op: &Operation) -> bool {
     match op {
         Operation::Create(_)
@@ -291,6 +332,8 @@ fn names(interner: &Interner<Id>) -> Vec<String> {
         .collect()
 }
 
+/// The `RETURN` clause that ends `sq`, if it has one. Braced queries give
+/// `None`.
 fn final_return(sq: &SingleQuery) -> Option<&Return> {
     let body = match &sq.kind {
         SingleQueryKind::SinglePart(sp) => &sp.body,
@@ -321,6 +364,20 @@ fn column_names(ret: Option<&Return>, outputs: &[BindingId], hir: &HirQuery) -> 
 impl Query {
     /// Runs the query against `graph`. Fails if the query would modify the
     /// graph; use [`Query::execute_mut`] for those.
+    ///
+    /// # Errors
+    ///
+    /// - [`CypherError::InvalidQuery`] if the query can modify the graph, if
+    ///   `params` has no value for a parameter of the query, or if the query
+    ///   misuses an aggregate function.
+    /// - [`CypherError::TypeMismatch`] if an operator or function gets a value
+    ///   of the wrong type.
+    /// - [`CypherError::DivisionByZero`] if the query divides an integer by
+    ///   zero, or takes an integer modulo zero.
+    /// - [`CypherError::RuntimeError`] if a function gets an invalid argument
+    ///   or an integer arithmetic overflows.
+    /// - [`CypherError::Unsupported`] if the query evaluates an expression
+    ///   that this crate does not implement, for example a regular expression.
     pub fn execute<G: crate::CypherGraph>(
         &self,
         graph: &G,
@@ -335,6 +392,19 @@ impl Query {
     }
 
     /// Runs the query against `graph`, applying its updates.
+    ///
+    /// If the query fails, the graph stays unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::execute`], except the error for a query
+    /// that modifies the graph. Updates add these cases:
+    ///
+    /// - [`CypherError::InvalidQuery`] if a `SET`, `REMOVE` or `CREATE` target
+    ///   is invalid, for example a relationship without exactly one type.
+    /// - [`CypherError::RuntimeError`] if `MERGE` meets a `null` property
+    ///   value, `DELETE` meets a node that still has relationships, or the
+    ///   query uses an element that does not exist or that it deleted before.
     pub fn execute_mut<G: crate::CypherGraphMut>(
         &self,
         graph: &mut G,
