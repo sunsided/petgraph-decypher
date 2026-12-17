@@ -15,8 +15,11 @@ use super::value;
 /// `known_failures.txt`), its title, and the prefix of its environment
 /// variables (`<PREFIX>_FILTER`, `<PREFIX>_VERBOSE`, `<PREFIX>_BLESS`).
 pub struct Suite<'a> {
+    /// The suite directory. It holds `features/`, `graphs/` and `known_failures.txt`.
     pub dir: PathBuf,
+    /// The suite name in the printed tally.
     pub title: &'a str,
+    /// The prefix of the environment variables that control the run, such as `TCK`.
     pub env_prefix: &'a str,
     /// The command that regenerates `known_failures.txt`, for messages.
     pub test_name: &'a str,
@@ -26,6 +29,11 @@ pub struct Suite<'a> {
     pub ids_by_name: bool,
 }
 
+/// Adds all `.feature` files below `dir` to `out`, in sorted path order.
+///
+/// # Panics
+///
+/// Panics if a directory or a directory entry cannot be read.
 fn feature_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .unwrap_or_else(|e| panic!("cannot read {}: {e}", dir.display()))
@@ -53,6 +61,9 @@ fn guarded(f: impl FnOnce() -> Outcome) -> Outcome {
     })
 }
 
+/// Joins the whitespace-separated words of `s` with single spaces.
+///
+/// Cuts the result after `max` characters and adds `…`.
 fn one_line(s: &str, max: usize) -> String {
     let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
     match flat.char_indices().nth(max) {
@@ -84,10 +95,14 @@ fn category(id: &str) -> String {
     }
 }
 
+/// The scenario counts of one category, or of the whole suite.
 #[derive(Default)]
 struct Tally {
+    /// The number of scenarios that passed.
     pass: usize,
+    /// The number of scenarios that failed, panic included.
     fail: usize,
+    /// The number of skipped scenarios.
     skip: usize,
 }
 

@@ -91,11 +91,19 @@ use petgraph::Graph;
 /// Runs read-only Cypher queries on a graph.
 pub trait PetgraphCypher: CypherGraph + Sized {
     /// Runs a read-only query.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::new`] and [`Query::execute`].
     fn cypher(&self, query: &str) -> Result<QueryResult, CypherError> {
         Query::new(query)?.execute(self, &Parameters::new())
     }
 
     /// Runs a read-only query with parameters (`$name` reads `params["name"]`).
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::new`] and [`Query::execute`].
     fn cypher_params(&self, query: &str, params: &Parameters) -> Result<QueryResult, CypherError> {
         Query::new(query)?.execute(self, params)
     }
@@ -103,6 +111,10 @@ pub trait PetgraphCypher: CypherGraph + Sized {
     /// Runs a read-only query and selects the nodes, relationships and paths
     /// it returns. For parameters, run a [`Query`] and use
     /// [`Selection::from_result`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::new`] and [`Query::execute`].
     fn cypher_select(&self, query: &str) -> Result<Selection, CypherError> {
         let result = self.cypher(query)?;
         Ok(Selection::from_result(&result, self))
@@ -115,11 +127,19 @@ impl<G: CypherGraph> PetgraphCypher for G {}
 /// `DELETE`, on a graph.
 pub trait PetgraphCypherMut: CypherGraphMut + Sized {
     /// Runs a query that may modify the graph and returns its rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::new`] and [`Query::execute_mut`].
     fn cypher_mut(&mut self, query: &str) -> Result<QueryResult, CypherError> {
         Query::new(query)?.execute_mut(self, &Parameters::new())
     }
 
     /// Runs a query that may modify the graph, with parameters.
+    ///
+    /// # Errors
+    ///
+    /// Returns the errors of [`Query::new`] and [`Query::execute_mut`].
     fn cypher_mut_params(
         &mut self,
         query: &str,
@@ -133,6 +153,10 @@ impl<G: CypherGraphMut> PetgraphCypherMut for G {}
 
 /// Builds a new graph with custom weights by running `query` (typically
 /// `CREATE` / `MERGE` clauses) on an empty graph.
+///
+/// # Errors
+///
+/// Returns the errors of [`Query::new`] and [`Query::execute_mut`].
 ///
 /// ```rust
 /// use petgraph_decypher::{EdgeData, NodeData, build_graph_from_cypher_typed};
@@ -153,6 +177,10 @@ pub fn build_graph_from_cypher_typed<N: CypherNodeMut, E: CypherEdgeMut>(
 
 /// Builds a new `Graph<NodeData, EdgeData>` by running `query` on an empty
 /// graph.
+///
+/// # Errors
+///
+/// Returns the errors of [`Query::new`] and [`Query::execute_mut`].
 ///
 /// ```rust
 /// use petgraph_decypher::build_graph_from_cypher;

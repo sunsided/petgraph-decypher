@@ -36,7 +36,10 @@ use crate::value::Value;
 /// [`subgraph`]: Selection::subgraph
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Selection {
+    /// The selected nodes, including the end nodes of every selected
+    /// relationship.
     nodes: BTreeSet<NodeIndex>,
+    /// The selected relationships.
     edges: BTreeSet<EdgeIndex>,
 }
 
@@ -60,6 +63,8 @@ impl Selection {
         selection
     }
 
+    /// Adds the graph elements in `value` to the selection. Recurses into
+    /// lists and maps, and ignores all other values.
     fn add<G: CypherGraph>(&mut self, value: &Value, graph: &G) {
         match value {
             Value::Node(n) => {

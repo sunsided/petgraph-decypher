@@ -18,6 +18,7 @@ use crate::value::{Path, Properties, Value};
 /// What a pattern relationship matched.
 #[derive(Debug, Clone)]
 enum Hop {
+    /// A single-hop relationship: its one edge.
     One(EdgeIndex),
     /// A variable-length relationship: its edges in pattern order (left to
     /// right).
@@ -81,11 +82,19 @@ struct Search<'a, 'q, A: Access> {
     node_props: Vec<PropertyMap>,
     /// The property map of each pattern relationship, by position.
     rel_props: Vec<PropertyMap>,
+    /// The graph node of each pattern node, by position; `None` while
+    /// unmatched.
     nodes: Vec<Option<NodeIndex>>,
+    /// What each pattern relationship matched, by position; `None` while
+    /// unmatched.
     hops: Vec<Option<Hop>>,
     /// Edges matched so far: a pattern uses each relationship at most once.
     used: Vec<EdgeIndex>,
+    /// The most matches to find; the search stops at this count. `None`
+    /// for all matches.
     limit: Option<usize>,
+    /// The complete matches found so far. Each one is a copy of the input
+    /// row with the pattern variables bound.
     out: Vec<Row>,
 }
 
@@ -318,6 +327,9 @@ pub(super) fn null_unbound(pattern: &GraphPattern, mut row: Row) -> Row {
     row
 }
 
+/// Whether an element has every property of `expected` with an equal value.
+/// `get` reads a property of the element. A `null` in `expected` never
+/// matches, as in Cypher.
 fn props_match<'v>(expected: &Properties, get: impl Fn(&str) -> Option<&'v Value>) -> bool {
     expected
         .iter()
@@ -325,10 +337,18 @@ fn props_match<'v>(expected: &Properties, get: impl Fn(&str) -> Option<&'v Value
 }
 
 impl<A: Access> Search<'_, '_, A> {
+    /// Whether the search has found `limit` matches.
     fn done(&self) -> bool {
         self.limit.is_some_and(|l| self.out.len() >= l)
     }
 
+    /// One recursion step of the backtracking search.
+    ///
+    /// The step expands an unmatched relationship next to a matched node.
+    /// Without one, it matches a new pattern node, and prefers nodes that
+    /// `row` binds already. When all is matched, it calls
+    /// [`Search::finish`]. Each step restores `row` and the search state
+    /// before it returns.
     fn step(&mut self, row: &mut Row) -> Result<()> {
         if self.done() {
             return Ok(());
@@ -387,6 +407,9 @@ impl<A: Access> Search<'_, '_, A> {
         }
     }
 
+    /// Whether graph node `n` can match pattern node `ni`: it is alive,
+    /// agrees with an earlier match or binding, and has the labels, label
+    /// expression and fixed properties of the pattern node.
     fn node_ok(&self, ni: usize, n: NodeIndex, row: &Row) -> Result<bool> {
         if !self.ex.node_alive(n) {
             return Ok(false);
@@ -425,6 +448,9 @@ impl<A: Access> Search<'_, '_, A> {
         })
     }
 
+    /// Whether edge `e` can match pattern relationship `ri`: it is alive, no
+    /// other part of the match uses it, and it has a type and the fixed
+    /// properties of the pattern relationship.
     fn edge_ok(&self, ri: usize, e: EdgeIndex, row: &Row) -> Result<bool> {
         if !self.ex.edge_alive(e) || self.used.contains(&e) {
             return Ok(false);
@@ -456,12 +482,17 @@ impl<A: Access> Search<'_, '_, A> {
         })
     }
 
+    /// Matches pattern node `ni` to `n` and binds its variable in `row`.
+    /// Returns the old slot value for [`Search::unassign_node`]; `None` when
+    /// the pattern node has no variable.
     fn assign_node(&mut self, ni: usize, n: NodeIndex, row: &mut Row) -> Option<Option<Rc<Value>>> {
         self.nodes[ni] = Some(n);
         let b = self.pattern.nodes[ni].binding?;
         Some(row[b.0].replace(Rc::new(Value::Node(n))))
     }
 
+    /// Reverts [`Search::assign_node`]: unmatches pattern node `ni` and
+    /// restores the `saved` slot value in `row`.
     fn unassign_node(&mut self, ni: usize, saved: Option<Option<Rc<Value>>>, row: &mut Row) {
         self.nodes[ni] = None;
         if let (Some(b), Some(old)) = (self.pattern.nodes[ni].binding, saved) {
@@ -494,6 +525,14 @@ impl<A: Access> Search<'_, '_, A> {
         out
     }
 
+    /// Matches pattern relationship `ri` from its matched end node, and
+    /// continues the search for each match. A relationship variable that an
+    /// earlier clause bound restricts the match to that relationship.
+    ///
+    /// # Panics
+    ///
+    /// Panics when neither end node of `ri` is matched. [`Search::step`]
+    /// only expands a relationship next to a matched node.
     fn expand(&mut self, ri: usize, row: &mut Row) -> Result<()> {
         let rel = &self.pattern.relationships[ri];
         let from_left = self.nodes[rel.left].is_some();
@@ -781,6 +820,14 @@ impl<A: Access> Search<'_, '_, A> {
         }
     }
 
+    /// Builds the path value of a path pattern from the current match: its
+    /// nodes and relationships from left to right.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when the path has no node, a
+    /// relationship of the path is not matched, or an edge has no end nodes.
+    /// A complete match makes none of these occur.
     fn path(&self, binding: &PathPattern) -> Result<Path> {
         let graph = self.ex.graph();
         let first = binding

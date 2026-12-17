@@ -9,32 +9,50 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 /// A value as it appears in a TCK result table.
 #[derive(Debug, Clone)]
 pub enum TckValue {
+    /// The `null` literal.
     Null,
+    /// A `true` or `false` literal.
     Bool(bool),
+    /// An integer literal that fits in 64 bits.
     Int(i64),
+    /// A float literal, or one of `NaN`, `Inf` and `-Inf`.
     Float(f64),
+    /// A single-quoted string literal, with its escapes resolved.
     String(String),
+    /// A list in square brackets. The elements can have different types.
     List(Vec<TckValue>),
+    /// A map in curly braces. The keys are sorted, so the rendering is stable.
     Map(BTreeMap<String, TckValue>),
+    /// A node in the form `(:A:B {k: v})`.
     Node(Node),
+    /// A relationship in the form `[:T {k: v}]`.
     Rel(Rel),
+    /// A path in the form `<(a)-[:T]->(b)<-[:U]-(c)>`.
     Path(Path),
 }
 
+/// A node value. The TCK does not show node identities, only labels and properties.
 #[derive(Debug, Clone, Default)]
 pub struct Node {
+    /// The labels in the order of the source. The rendering sorts them.
     pub labels: Vec<String>,
+    /// The properties of the node. An empty map renders as no property block.
     pub properties: BTreeMap<String, TckValue>,
 }
 
+/// A relationship value. The TCK does not show its identity or end nodes.
 #[derive(Debug, Clone, Default)]
 pub struct Rel {
+    /// The relationship type, without the leading `:`.
     pub rel_type: String,
+    /// The properties of the relationship. An empty map renders as no property block.
     pub properties: BTreeMap<String, TckValue>,
 }
 
+/// A path value: a start node and zero or more hops.
 #[derive(Debug, Clone)]
 pub struct Path {
+    /// The first node of the path.
     pub start: Node,
     /// `(relationship, points forward, next node)` per hop.
     pub hops: Vec<(Rel, bool, Node)>,
@@ -50,6 +68,9 @@ impl TckValue {
         out
     }
 
+    /// Appends the canonical form of the value to `out`.
+    ///
+    /// See [`TckValue::canonical`] for the rules.
     fn render(&self, out: &mut String, sort_lists: bool) {
         match self {
             TckValue::Null => out.push_str("null"),
@@ -95,6 +116,9 @@ pub fn set_float_digits(digits: usize) {
     FLOAT_DIGITS.store(digits, Ordering::Relaxed);
 }
 
+/// Appends `f` to `out` and applies the precision that [`set_float_digits`] sets.
+///
+/// `NaN` renders as `NaN`, infinities as `Inf` and `-Inf`. A negative zero renders as `0.0`.
 fn render_float(out: &mut String, f: f64) {
     let digits = FLOAT_DIGITS.load(Ordering::Relaxed);
     let f = if digits > 0 && f.is_finite() && f != 0.0 {
@@ -114,6 +138,7 @@ fn render_float(out: &mut String, f: f64) {
     }
 }
 
+/// Appends `map` as `{k: v, ...}` to `out`, keys in ascending order.
 fn render_map(out: &mut String, map: &BTreeMap<String, TckValue>, sort_lists: bool) {
     out.push('{');
     for (i, (k, v)) in map.iter().enumerate() {
@@ -126,6 +151,7 @@ fn render_map(out: &mut String, map: &BTreeMap<String, TckValue>, sort_lists: bo
     out.push('}');
 }
 
+/// Appends a space and the property map to `out`. An empty map adds nothing.
 fn render_props(out: &mut String, props: &BTreeMap<String, TckValue>, sort_lists: bool) {
     if !props.is_empty() {
         out.push(' ');
@@ -133,6 +159,7 @@ fn render_props(out: &mut String, props: &BTreeMap<String, TckValue>, sort_lists
     }
 }
 
+/// Appends `node` to `out`, labels sorted ascending.
 fn render_node(out: &mut String, node: &Node, sort_lists: bool) {
     let mut labels = node.labels.clone();
     labels.sort();
@@ -144,6 +171,7 @@ fn render_node(out: &mut String, node: &Node, sort_lists: bool) {
     out.push(')');
 }
 
+/// Appends `rel` to `out` as `[:T {k: v}]`.
 fn render_rel(out: &mut String, rel: &Rel, sort_lists: bool) {
     write!(out, "[:{}", rel.rel_type).unwrap();
     render_props(out, &rel.properties, sort_lists);
@@ -165,24 +193,33 @@ pub fn parse(input: &str) -> Result<TckValue, String> {
     Ok(value)
 }
 
+/// A recursive-descent parser for one TCK table cell.
 struct Parser<'a> {
+    /// The input as bytes, for single-byte lookahead.
     s: &'a [u8],
+    /// The byte offset of the next unread input.
     i: usize,
+    /// The input as text, for slices, token matches and error messages.
     src: &'a str,
 }
 
 impl Parser<'_> {
+    /// Skips ASCII whitespace.
     fn ws(&mut self) {
         while self.i < self.s.len() && self.s[self.i].is_ascii_whitespace() {
             self.i += 1;
         }
     }
 
+    /// Returns the next byte after whitespace, but does not consume it.
     fn peek(&mut self) -> Option<u8> {
         self.ws();
         self.s.get(self.i).copied()
     }
 
+    /// Consumes `token` after whitespace if the input continues with it.
+    ///
+    /// Returns `true` if it consumed the token.
     fn eat(&mut self, token: &str) -> bool {
         self.ws();
         if self.src[self.i..].starts_with(token) {
@@ -193,6 +230,11 @@ impl Parser<'_> {
         }
     }
 
+    /// Consumes `token` after whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message with the offset if the input does not continue with `token`.
     fn expect(&mut self, token: &str) -> Result<(), String> {
         if self.eat(token) {
             Ok(())
@@ -204,6 +246,13 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses one value of any kind, selected by its first character.
+    ///
+    /// A `[` starts a list, or a relationship if a `:` follows it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the value is malformed or the input ends.
     fn value(&mut self) -> Result<TckValue, String> {
         match self.peek() {
             Some(b'\'') => self.string().map(TckValue::String),
@@ -235,6 +284,13 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses a bare word: `null`, a boolean, a special float, an integer or a float.
+    ///
+    /// Integers take priority over floats, so `1` is an integer and `1.0` is a float.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the word is none of these.
     fn atom(&mut self) -> Result<TckValue, String> {
         self.ws();
         let start = self.i;
@@ -263,6 +319,13 @@ impl Parser<'_> {
         })
     }
 
+    /// Parses a single-quoted string and resolves `\n`, `\t` and `\r`.
+    ///
+    /// A backslash before any other character keeps that character as it is.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the string has no closing quote.
     fn string(&mut self) -> Result<String, String> {
         self.expect("'")?;
         let mut out = String::new();
@@ -286,6 +349,13 @@ impl Parser<'_> {
         Err(format!("unterminated string in `{}`", self.src))
     }
 
+    /// Parses a label, a type or a map key: a run of ASCII letters, digits and `_`.
+    ///
+    /// A name in backticks can contain any character except a backtick.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if no name starts here, or a backtick name has no end.
     fn name(&mut self) -> Result<String, String> {
         self.ws();
         if self.eat("`") {
@@ -308,6 +378,11 @@ impl Parser<'_> {
         Ok(self.src[start..self.i].to_owned())
     }
 
+    /// Parses a map in the form `{k: v, ...}`. A later duplicate key replaces an earlier one.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if a key, a value or a delimiter is malformed.
     fn map(&mut self) -> Result<BTreeMap<String, TckValue>, String> {
         self.expect("{")?;
         let mut map = BTreeMap::new();
@@ -325,6 +400,11 @@ impl Parser<'_> {
         }
     }
 
+    /// Parses a node in the form `(:A:B {k: v})`. Labels and properties are optional.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the node is malformed.
     fn node(&mut self) -> Result<Node, String> {
         self.expect("(")?;
         let mut node = Node::default();
@@ -338,6 +418,11 @@ impl Parser<'_> {
         Ok(node)
     }
 
+    /// Parses a relationship in the form `[:T {k: v}]`. The type is necessary.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if the relationship is malformed.
     fn rel(&mut self) -> Result<Rel, String> {
         self.expect("[")?;
         self.expect(":")?;
@@ -352,6 +437,11 @@ impl Parser<'_> {
         Ok(rel)
     }
 
+    /// Parses a path in the form `<(a)-[:T]->(b)<-[:U]-(c)>`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error message if a node, a relationship or an arrow is malformed.
     fn path(&mut self) -> Result<Path, String> {
         self.expect("<")?;
         let start = self.node()?;

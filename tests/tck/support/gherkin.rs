@@ -2,45 +2,73 @@
 //! `Feature`, `Background`, `Scenario`, `Scenario Outline` with `Examples`,
 //! steps with doc strings or tables, and comments.
 
+/// One parsed `.feature` file.
 #[derive(Debug, Default)]
 pub struct Feature {
+    /// The tags on the `Feature:` line, without the leading `@`.
     pub tags: Vec<String>,
+    /// The `Background` steps. Every scenario of the feature runs them first.
     pub background: Vec<Step>,
+    /// The scenarios and scenario outlines in file order.
     pub scenarios: Vec<Scenario>,
 }
 
+/// One `Scenario` or `Scenario Outline`.
 #[derive(Debug, Default)]
 pub struct Scenario {
+    /// The text after the keyword, trimmed.
     pub name: String,
     /// 1-based line of the `Scenario:` keyword.
     pub line: usize,
+    /// The tags of the scenario, without the leading `@`. Feature tags are not included.
     pub tags: Vec<String>,
+    /// The steps in file order, without the background steps.
     pub steps: Vec<Step>,
+    /// The `Examples` blocks of an outline. Empty for a plain scenario.
     pub examples: Vec<Examples>,
 }
 
+/// One `Examples` block of a scenario outline.
 #[derive(Debug, Default)]
 pub struct Examples {
+    /// The tags of this block, without the leading `@`.
     pub tags: Vec<String>,
+    /// The table rows as cells. The first row is the header with the placeholder names.
     pub rows: Vec<Vec<String>>,
 }
 
+/// One `Given`, `When`, `Then`, `And` or `But` step.
 #[derive(Debug, Clone, Default)]
 pub struct Step {
+    /// The text after the keyword, trimmed.
     pub text: String,
+    /// The doc string below the step, with the common indent of the opening `"""` removed.
     pub docstring: Option<String>,
+    /// The data table below the step, as rows of unescaped cells. Empty if the step has no table.
     pub table: Vec<Vec<String>>,
 }
 
+/// The keywords that start a step. The trailing space prevents matches on longer words.
 const STEP_KEYWORDS: [&str; 5] = ["Given ", "When ", "Then ", "And ", "But "];
 
+/// The block that receives the next step, doc string or table.
 enum Target {
+    /// No block yet: the parser has not seen `Background`, `Scenario` or `Examples`.
     None,
+    /// The `Background` block.
     Background,
+    /// The last scenario.
     Scenario,
+    /// The last `Examples` block. Only tables can follow.
     Examples,
 }
 
+/// Parses the text of a `.feature` file.
+///
+/// # Errors
+///
+/// Returns an error message with the line number if a step, doc string or table has no
+/// block to go in, a doc string has no end, or a line has an unknown form.
 pub fn parse(source: &str) -> Result<Feature, String> {
     let mut feature = Feature::default();
     let mut tags = Vec::new();

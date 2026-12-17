@@ -49,6 +49,8 @@ pub trait CypherGraphMut: CypherGraph<Node: CypherNodeMut, Edge: CypherEdgeMut> 
     fn remove(&mut self, nodes: Vec<NodeIndex>, edges: Vec<EdgeIndex>);
 }
 
+/// The end of the edge `source`-`target` that is not `node`. For a loop, the
+/// result is `node` itself.
 fn other_end(node: NodeIndex, source: NodeIndex, target: NodeIndex) -> NodeIndex {
     if source == node { target } else { source }
 }

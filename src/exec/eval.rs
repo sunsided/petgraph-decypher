@@ -16,15 +16,23 @@ use crate::error::CypherError;
 use crate::graph::CypherGraph;
 use crate::value::{Properties, Value, format_float};
 
+/// The [`CypherError::TypeMismatch`] for an operator or function (`what`)
+/// that gets a value of the wrong type.
 fn type_error(what: &str, value: &Value) -> CypherError {
     CypherError::TypeMismatch(format!("{what} does not accept {}", value.type_name()))
 }
 
+/// The error for integer arithmetic that leaves the `i64` range.
 fn overflow() -> CypherError {
     CypherError::RuntimeError("integer overflow".into())
 }
 
 /// Three-valued logic: `Some(bool)` or `None` for `null`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] when `value` is not a boolean or
+/// `null`. `what` names the operator in the message.
 fn truth(value: &Value, what: &str) -> Result<Option<bool>> {
     match value {
         Value::Boolean(b) => Ok(Some(*b)),
@@ -33,11 +41,20 @@ fn truth(value: &Value, what: &str) -> Result<Option<bool>> {
     }
 }
 
+/// The inverse of [`truth`]: `None` becomes `null`.
 fn from_truth(t: Option<bool>) -> Value {
     t.map_or(Value::Null, Value::Boolean)
 }
 
 /// `<`, `<=`, `>`, `>=`, `=`, `<>` with Cypher's `null` semantics.
+///
+/// A `null` operand gives `null`. Values that cannot be ordered against each
+/// other also give `null`. An ordering with `NaN` and a number is `false`.
+/// The string operators give `null` unless both operands are strings.
+///
+/// # Errors
+///
+/// Returns [`CypherError::Unsupported`] for `=~`.
 fn compare(op: ComparisonOperator, a: &Value, b: &Value) -> Result<Value> {
     use ComparisonOperator as C;
     Ok(match op {
@@ -75,6 +92,8 @@ fn compare(op: ComparisonOperator, a: &Value, b: &Value) -> Result<Value> {
     })
 }
 
+/// The comparison operator of a binary operator; `None` for the other
+/// operators.
 fn comparison_op(op: BinaryOp) -> Option<ComparisonOperator> {
     use ComparisonOperator as C;
     Some(match op {
@@ -92,6 +111,20 @@ fn comparison_op(op: BinaryOp) -> Option<ComparisonOperator> {
     })
 }
 
+/// `+`, `-`, `*`, `/`, `%` and `^` with Cypher's `null` semantics: a
+/// `null` operand gives `null`.
+///
+/// Two integers give an integer; any float operand gives a float. `+` also
+/// concatenates lists, adds an item to a list, and concatenates a string with
+/// a string, number or boolean.
+///
+/// # Errors
+///
+/// Returns [`CypherError::DivisionByZero`] for an integer `/` or `%` by 0.
+/// Returns [`CypherError::RuntimeError`] when integer arithmetic overflows.
+/// Returns [`CypherError::TypeMismatch`] for operands that are not numbers
+/// and that `+` cannot concatenate. Returns [`CypherError::Unsupported`] for
+/// other operators.
 fn arithmetic(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
     use Value as V;
     if a.is_null() || b.is_null() {
@@ -148,6 +181,12 @@ fn arithmetic(op: BinaryOp, a: Value, b: Value) -> Result<Value> {
     }
 }
 
+/// The text of a value that `+` concatenates to a string.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] for a value that is not a string,
+/// number or boolean.
 fn concat_part(v: &Value) -> Result<String> {
     match v {
         Value::String(s) => Ok(s.clone()),
@@ -158,6 +197,12 @@ fn concat_part(v: &Value) -> Result<String> {
     }
 }
 
+/// Applies `f` to two numbers as floats. `op` names the operator in the
+/// error message.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] when an operand is not a number.
 fn float_op(a: &Value, b: &Value, op: &str, f: impl Fn(f64, f64) -> f64) -> Result<Value> {
     match (a.as_f64(), b.as_f64()) {
         (Some(x), Some(y)) => Ok(Value::Float(f(x, y))),
@@ -173,6 +218,19 @@ fn list_index(len: usize, i: i64) -> Option<usize> {
 }
 
 impl<A: Access> Executor<'_, A> {
+    /// Evaluates the expression `id` of the current unit on `row`.
+    ///
+    /// Most operators propagate `null`: a `null` operand gives `null`. Reads
+    /// of an element that this query deleted fail. The row stays unchanged;
+    /// scoped variables (list comprehensions, `reduce`) bind in a copy.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] for an operand of the wrong
+    /// type, [`CypherError::RuntimeError`] for overflow or a read of a deleted
+    /// element, [`CypherError::DivisionByZero`] for an integer division by 0,
+    /// and [`CypherError::Unsupported`] for expressions that this crate does
+    /// not run (subqueries, `=~`, `allReduce` and others).
     pub(super) fn eval(&self, id: ExprId, row: &Row) -> Result<Value> {
         let q = self.q;
         let expr = &q.hir.arenas.expressions.get(id).kind;
@@ -481,6 +539,10 @@ impl<A: Access> Executor<'_, A> {
         Ok(from_truth(result))
     }
 
+    /// Evaluates a binary operator.
+    ///
+    /// `AND`, `OR` and `XOR` use three-valued logic. Like Neo4j, `AND` and
+    /// `OR` skip the right side when the left side decides the result.
     fn binary(&self, op: BinaryOp, left: ExprId, right: ExprId, row: &Row) -> Result<Value> {
         match op {
             BinaryOp::And | BinaryOp::Or | BinaryOp::Xor => {
@@ -545,6 +607,12 @@ impl<A: Access> Executor<'_, A> {
         })
     }
 
+    /// `CASE`: the `THEN` of the first `WHEN` that holds, else the `ELSE`,
+    /// else `null`.
+    ///
+    /// With a scrutinee, a `WHEN` holds when it equals the scrutinee. A
+    /// `null` scrutinee matches no `WHEN`. Without one, a `WHEN` must be
+    /// `true`; `null` does not hold.
     fn case(&self, case: &CaseExpr, row: &Row) -> Result<Value> {
         let scrutinee = case.scrutinee.map(|s| self.eval(s, row)).transpose()?;
         for alt in &case.alternatives {
@@ -613,6 +681,11 @@ impl<A: Access> Executor<'_, A> {
         }
     }
 
+    /// Calls a scalar function on the evaluated `args`.
+    ///
+    /// `timestamp()` returns the start time of the query. `exists()` does
+    /// not evaluate a pattern argument as a value. It checks for a match.
+    /// Functions that read the graph go to [`Executor::graph_function`].
     fn call(&self, f: Function, args: &[ExprId], row: &Row) -> Result<Value> {
         let Function::Scalar(f) = f else {
             return Err(CypherError::InvalidQuery(
@@ -657,6 +730,16 @@ impl<A: Access> Executor<'_, A> {
         }
     }
 
+    /// Functions that read the graph or a path: `id`, `labels`, `type`,
+    /// `properties`, `keys`, `startNode`, `endNode`, `nodes`,
+    /// `relationships` and `length`. A `null` argument gives `null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when there is not exactly one
+    /// argument. Returns [`CypherError::RuntimeError`] when `labels`,
+    /// `properties` or `keys` read a deleted element. Returns
+    /// [`CypherError::TypeMismatch`] for an argument of the wrong type.
     fn graph_function(&self, f: Scalar, args: Vec<Value>) -> Result<Value> {
         let [arg] = <[Value; 1]>::try_from(args)
             .map_err(|_| CypherError::InvalidQuery(format!("{f:?}() expects 1 argument")))?;

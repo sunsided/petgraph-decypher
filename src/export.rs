@@ -20,6 +20,14 @@ use crate::value::Value;
 /// [`Value::is_property_value`]), or if `graph` lists a node or relationship
 /// it then cannot return.
 ///
+/// # Errors
+///
+/// - [`CypherError::TypeMismatch`] if a property holds a value that `CREATE`
+///   cannot store.
+/// - [`CypherError::RuntimeError`] if `graph` lists a node or relationship
+///   but cannot return it, or if a relationship ends at a node that `graph`
+///   does not list.
+///
 /// ```
 /// use petgraph_decypher::{build_graph_from_cypher, to_cypher_create};
 ///

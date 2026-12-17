@@ -209,6 +209,9 @@ impl Value {
         self.order(other) == Ordering::Equal
     }
 
+    /// The value as a float, if it is an integer or a float.
+    ///
+    /// Integers beyond 2^53 lose precision.
     pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
             Value::Integer(i) => Some(*i as f64),
@@ -230,6 +233,7 @@ fn num_cmp(a: &Value, b: &Value) -> Option<Ordering> {
     }
 }
 
+/// Compares integer `i` with float `f` exactly. `None` if `f` is `NaN`.
 fn int_float_cmp(i: i64, f: f64) -> Option<Ordering> {
     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
     if f.is_nan() {
@@ -254,6 +258,8 @@ fn int_float_cmp(i: i64, f: f64) -> Option<Ordering> {
     }))
 }
 
+/// Cypher equality over all `pairs`, with three-valued logic: `false` if a
+/// pair differs, else `None` if a pair compares with `null`, else `true`.
 fn all_eq<'a>(pairs: impl Iterator<Item = (&'a Value, &'a Value)>) -> Option<bool> {
     let mut saw_null = false;
     for (a, b) in pairs {
