@@ -1,0 +1,1 @@
+UNWIND [1, 2, 3] AS x WITH collect(x) AS xs RETURN reduce(s = 0, y IN xs | s + y), [y IN xs WHERE y > 1 | y * 2]

@@ -1,0 +1,1 @@
+RETURN toUpper('a') + substring('hello', 1, 3), round(2.555, 2, 'HALF_EVEN'), CASE WHEN 1 > 2 THEN 'x' ELSE null END

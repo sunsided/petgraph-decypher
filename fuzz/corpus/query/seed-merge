@@ -1,0 +1,1 @@
+MERGE (n:N {id: $p}) ON CREATE SET n.c = 1 ON MATCH SET n.c = n.c + 1 RETURN n
