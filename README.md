@@ -8,6 +8,22 @@
 [![License](https://img.shields.io/crates/l/petgraph-decypher)](https://github.com/sunsided/petgraph-decypher#license)
 [![unsafe forbidden](https://img.shields.io/badge/unsafe-forbidden-success.svg)](https://github.com/rust-secure-code/safety-dance/)
 
+<!-- START doctoc generated TOC please keep comment here to allow auto update -->
+<!-- DON'T EDIT THIS SECTION, INSTEAD RE-RUN doctoc TO UPDATE -->
+
+- [Overview](#overview)
+- [What works](#what-works)
+- [openCypher conformance](#opencypher-conformance)
+- [API](#api)
+  - [Selections and petgraph algorithms](#selections-and-petgraph-algorithms)
+  - [Custom node and edge types](#custom-node-and-edge-types)
+  - [Node and edge data](#node-and-edge-data)
+- [MSRV](#msrv)
+- [Contributing](#contributing)
+- [License](#license)
+
+<!-- END doctoc -->
+
 Cypher-compatible front-end for [`petgraph`](https://crates.io/crates/petgraph):
 build, query, and mutate graphs with
 [openCypher](https://opencypher.org/)-compatible queries.
