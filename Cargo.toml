@@ -20,6 +20,10 @@ exclude = [
     "fuzz/",
 ]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--html-in-header", "docs/mermaid.html"]
+
 [dependencies]
 petgraph = "0.8"
 decypher = "0.6.1"

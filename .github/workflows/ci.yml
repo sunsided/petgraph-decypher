@@ -67,7 +67,7 @@ jobs:
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
 
   style:
-    name: style (separators, README links, typos, review index)
+    name: style (separators, README links, typos, review index, mermaid)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -84,6 +84,11 @@ jobs:
       # Remove when the repository has no docs/review/ registry.
       - name: Review index is current
         run: python3 scripts/review-index.py --check
+      - name: Mermaid diagrams render
+        run: python3 scripts/lint-mermaid.py
+        env:
+          MMDC: npx --yes @mermaid-js/mermaid-cli@12.2.0
+          MMDC_NO_SANDBOX: "1"
 
   doc:
     name: rustdoc
@@ -91,7 +96,7 @@ jobs:
     permissions:
       contents: read
     env:
-      RUSTDOCFLAGS: -D warnings
+      RUSTDOCFLAGS: -D warnings --html-in-header ${{ github.workspace }}/docs/mermaid.html
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
