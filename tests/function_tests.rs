@@ -270,10 +270,13 @@ fn round_with_precision_edge_cases() {
     };
     // Rounds the decimal form, not the slightly smaller double.
     assert_eq!(f("round(2.675, 2)"), 2.68);
-    // Negative precision rounds to tens, hundreds, …
-    assert_eq!(f("round(1234, -2)"), 1200.0);
-    assert_eq!(f("round(1250, -2, 'HALF_EVEN')"), 1200.0);
-    assert_eq!(f("round(1350, -2, 'HALF_EVEN')"), 1400.0);
+    // A negative precision is an error, as in Neo4j.
+    for expr in ["round(1234, -2)", "round(1250, -2, 'HALF_EVEN')"] {
+        assert!(
+            matches!(value_of(expr), Err(CypherError::RuntimeError(_))),
+            "{expr}"
+        );
+    }
     // Digits far below the precision.
     assert_eq!(f("round(0.0004, 2, 'UP')"), 0.01);
     assert_eq!(f("round(0.0004, 2)"), 0.0);

@@ -75,7 +75,7 @@ breaks or a listed one starts passing.
 
 `cargo test --test conformance` checks every built-in function on a petgraph
 graph against results recorded from Neo4j 5.26: 1292 scenarios over typical,
-edge-case and wrongly typed arguments, of which 1219 match. The 73 others are
+edge-case and wrongly typed arguments, of which 1224 match. The 68 others are
 deliberate differences, listed in
 [`tests/conformance`](tests/conformance/README.md). `tests/path_oracle.rs`
 checks variable-length matches and the path functions against a reference

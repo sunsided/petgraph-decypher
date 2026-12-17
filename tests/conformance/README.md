@@ -47,12 +47,12 @@ CONFORMANCE_BLESS=1 cargo test --test conformance
 - `var`, `varP`, `exists(n.prop)` and `length()` of a string or a list:
   kept by the engine, gone from Neo4j 5. `var`, `varP` and `exists` are
   checked by hand in `tests/function_tests.rs` instead.
-- `range()` with a `null` argument is `null` (null propagation); Neo4j 5.26
-  raises a `TypeError`.
-- `range(0, -1, 2)`: the openCypher TCK wants `[]` when the step points away
-  from the end; Neo4j returns `[0]`.
-- `round(x, precision)` with a negative precision rounds to tens, hundreds,
-  …, an extension of this engine; Neo4j 5.26 rejects it.
+- `range()` with a `null` argument is `null`, by Cypher's null propagation,
+  as in Memgraph; the TCK says nothing, and Neo4j raises a `TypeError`
+  (undocumented, through 2026.11).
+- `range(0, -1, 2)` is `[]`, as the openCypher TCK (List11), the Neo4j
+  manual, Memgraph, FalkorDB and Apache AGE have it; Neo4j 5.26 returns
+  `[0]`, a bug fixed in Neo4j 2026.11.
 - Errors that Neo4j reports while planning (a literal of the wrong type, a
   percentile outside `0.0..1.0`) are raised when the engine runs the query,
   or the other way round. A percentile outside `0.0..1.0` or `null` over
