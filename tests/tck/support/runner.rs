@@ -68,42 +68,61 @@ pub fn load(features_dir: &Path, path: &Path, ids_by_name: bool) -> Vec<Scenario
                 steps: base,
                 ignored,
             });
-            continue;
-        }
-        let mut n = 0;
-        for examples in &scenario.examples {
-            let Some((header, rows)) = examples.rows.split_first() else {
-                continue;
-            };
-            for row in rows {
-                n += 1;
-                let subst = |s: &str| {
-                    header.iter().zip(row).fold(s.to_owned(), |acc, (k, v)| {
-                        acc.replace(&format!("<{k}>"), v)
-                    })
-                };
-                let steps = base
-                    .iter()
-                    .map(|step| Step {
-                        text: subst(&step.text),
-                        docstring: step.docstring.as_deref().map(subst),
-                        table: step
-                            .table
-                            .iter()
-                            .map(|r| r.iter().map(|c| subst(c)).collect())
-                            .collect(),
-                    })
-                    .collect();
-                out.push(Scenario {
-                    id: format!("{id}#{n}"),
-                    name: subst(&scenario.name),
-                    steps,
-                    ignored: ignored || is_ignored(&examples.tags),
-                });
-            }
+        } else {
+            expand_outline(&id, scenario, &base, ignored, &mut out);
         }
     }
+
     out
+}
+
+/// Adds one scenario per example row of the outline `scenario` to `out`.
+///
+/// `id` is the id of the outline; each row adds `#<n>`, counted from 1 across
+/// all `Examples` blocks. `base` holds the background and outline steps with
+/// their placeholders. `ignored` is `true` if the feature or the outline has
+/// the `@ignore` tag.
+fn expand_outline(
+    id: &str,
+    scenario: &gherkin::Scenario,
+    base: &[Step],
+    ignored: bool,
+    out: &mut Vec<Scenario>,
+) {
+    let mut n = 0;
+    for examples in &scenario.examples {
+        let Some((header, rows)) = examples.rows.split_first() else {
+            continue;
+        };
+
+        for row in rows {
+            n += 1;
+            let subst = |s: &str| {
+                header.iter().zip(row).fold(s.to_owned(), |acc, (k, v)| {
+                    acc.replace(&format!("<{k}>"), v)
+                })
+            };
+            out.push(Scenario {
+                id: format!("{id}#{n}"),
+                name: subst(&scenario.name),
+                steps: base.iter().map(|step| fill_step(step, &subst)).collect(),
+                ignored: ignored || is_ignored(&examples.tags),
+            });
+        }
+    }
+}
+
+/// A copy of `step` with `subst` applied to its text, doc string and table cells.
+fn fill_step(step: &Step, subst: &impl Fn(&str) -> String) -> Step {
+    Step {
+        text: subst(&step.text),
+        docstring: step.docstring.as_deref().map(subst),
+        table: step
+            .table
+            .iter()
+            .map(|r| r.iter().map(|c| subst(c)).collect())
+            .collect(),
+    }
 }
 
 /// Returns `true` if `tags` contains the `ignore` tag.
@@ -180,41 +199,22 @@ impl State {
             .strip_prefix("the ")
             .and_then(|t| t.strip_suffix(" graph"))
         {
-            let script = graphs_dir.join(name).join(format!("{name}.cypher"));
-            let query = std::fs::read_to_string(&script)
-                .map_err(|e| StepError::Fail(format!("named graph {name}: {e}")))?;
-            return self.setup(&query);
+            return self.named_graph(name, graphs_dir);
         }
         if text == "having executed:" {
             return self.setup(docstring());
         }
         if text == "parameters are:" {
-            for row in table() {
-                let [name, cell] = row.as_slice() else {
-                    return fail(format!("malformed parameter row {row:?}"));
-                };
-                let value = value::parse(cell).map_err(StepError::Fail)?;
-                self.params.insert(name.clone(), value);
-            }
-            return Ok(());
+            return self.parameters(table());
         }
         if text.starts_with("there exists a procedure") {
             return Err(StepError::Skip("needs a test procedure".into()));
         }
         if text == "executing query:" || text == "executing control query:" {
-            if docstring().trim().is_empty() {
-                return fail("harness: query step without a query");
-            }
-            self.before = Some(self.engine.snapshot());
-            self.result = Some(self.engine.execute(docstring(), &self.params));
-            return Ok(());
+            return self.execute(docstring());
         }
         if text == "the result should be empty" {
-            let table = self.table()?;
-            if !table.rows.is_empty() {
-                return fail(format!("expected no rows, got {}", table.rows.len()));
-            }
-            return Ok(());
+            return self.expect_empty();
         }
         if let Some(mode) = text.strip_prefix("the result should be") {
             let ordered = mode.contains("in order");
@@ -233,6 +233,67 @@ impl State {
             return self.expect_error(kind, rest);
         }
         fail(format!("unknown step `{text}`"))
+    }
+
+    /// Loads the named graph `name` from its script below `graphs_dir`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if the script cannot be read or its setup fails.
+    fn named_graph(&mut self, name: &str, graphs_dir: &Path) -> Result<(), StepError> {
+        let script = graphs_dir.join(name).join(format!("{name}.cypher"));
+        let query = std::fs::read_to_string(&script)
+            .map_err(|e| StepError::Fail(format!("named graph {name}: {e}")))?;
+
+        self.setup(&query)
+    }
+
+    /// Stores the parameters of a `parameters are:` table: one name and value per row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if a row has not two cells or a value does not parse.
+    fn parameters(&mut self, table: &[Vec<String>]) -> Result<(), StepError> {
+        for row in table {
+            let [name, cell] = row.as_slice() else {
+                return fail(format!("malformed parameter row {row:?}"));
+            };
+            let value = value::parse(cell).map_err(StepError::Fail)?;
+            self.params.insert(name.clone(), value);
+        }
+
+        Ok(())
+    }
+
+    /// Runs `query` and keeps its result and the graph before it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if `query` is blank. A failing query is not
+    /// an error here: a later step checks the result.
+    fn execute(&mut self, query: &str) -> Result<(), StepError> {
+        if query.trim().is_empty() {
+            return fail("harness: query step without a query");
+        }
+
+        self.before = Some(self.engine.snapshot());
+        self.result = Some(self.engine.execute(query, &self.params));
+
+        Ok(())
+    }
+
+    /// Checks that the last query returned no rows.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StepError::Fail`] if no query ran, the query failed, or it returned rows.
+    fn expect_empty(&self) -> Result<(), StepError> {
+        let table = self.table()?;
+        if !table.rows.is_empty() {
+            return fail(format!("expected no rows, got {}", table.rows.len()));
+        }
+
+        Ok(())
     }
 
     /// Runs a setup query on the engine.
@@ -337,53 +398,8 @@ impl State {
         let Some(before) = self.before.take() else {
             return fail("no query was executed");
         };
-        let after = self.engine.snapshot();
-        let count = |a: usize| i64::try_from(a).expect("a count fits in i64");
-        let actual = [
-            (
-                "+nodes",
-                count(after.nodes.difference(&before.nodes).count()),
-            ),
-            (
-                "-nodes",
-                count(before.nodes.difference(&after.nodes).count()),
-            ),
-            (
-                "+relationships",
-                count(after.rels.difference(&before.rels).count()),
-            ),
-            (
-                "-relationships",
-                count(before.rels.difference(&after.rels).count()),
-            ),
-            (
-                "+labels",
-                count(after.labels.difference(&before.labels).count()),
-            ),
-            (
-                "-labels",
-                count(before.labels.difference(&after.labels).count()),
-            ),
-            (
-                "+properties",
-                count(after.properties.difference(&before.properties).count()),
-            ),
-            (
-                "-properties",
-                count(before.properties.difference(&after.properties).count()),
-            ),
-        ];
-        let mut want: BTreeMap<&str, i64> = BTreeMap::new();
-        for row in expected {
-            let [key, n] = row.as_slice() else {
-                return fail(format!("malformed side effect row {row:?}"));
-            };
-            let n = n
-                .trim()
-                .parse()
-                .map_err(|_| StepError::Fail(format!("bad side effect count {n:?}")))?;
-            want.insert(key.trim(), n);
-        }
+        let actual = graph_changes(&before, &self.engine.snapshot());
+        let want = expected_side_effects(expected)?;
         let diffs: Vec<String> = actual
             .iter()
             .filter_map(|(key, got)| {
@@ -433,6 +449,67 @@ impl State {
             None => fail("no query was executed"),
         }
     }
+}
+
+/// The side-effect counts between the graphs `before` and `after`, by TCK key
+/// such as `+nodes`.
+fn graph_changes(before: &Snapshot, after: &Snapshot) -> [(&'static str, i64); 8] {
+    let count = |a: usize| i64::try_from(a).expect("a count fits in i64");
+    [
+        (
+            "+nodes",
+            count(after.nodes.difference(&before.nodes).count()),
+        ),
+        (
+            "-nodes",
+            count(before.nodes.difference(&after.nodes).count()),
+        ),
+        (
+            "+relationships",
+            count(after.rels.difference(&before.rels).count()),
+        ),
+        (
+            "-relationships",
+            count(before.rels.difference(&after.rels).count()),
+        ),
+        (
+            "+labels",
+            count(after.labels.difference(&before.labels).count()),
+        ),
+        (
+            "-labels",
+            count(before.labels.difference(&after.labels).count()),
+        ),
+        (
+            "+properties",
+            count(after.properties.difference(&before.properties).count()),
+        ),
+        (
+            "-properties",
+            count(before.properties.difference(&after.properties).count()),
+        ),
+    ]
+}
+
+/// Parses the rows of a side-effects table into counts by key.
+///
+/// # Errors
+///
+/// Returns [`StepError::Fail`] if a row has not two cells or a count does not parse.
+fn expected_side_effects(expected: &[Vec<String>]) -> Result<BTreeMap<&str, i64>, StepError> {
+    let mut want = BTreeMap::new();
+    for row in expected {
+        let [key, n] = row.as_slice() else {
+            return fail(format!("malformed side effect row {row:?}"));
+        };
+        let n = n
+            .trim()
+            .parse()
+            .map_err(|_| StepError::Fail(format!("bad side effect count {n:?}")))?;
+        want.insert(key.trim(), n);
+    }
+
+    Ok(want)
 }
 
 /// Renders rows as `{[a | b], [c | d]}` for failure messages.

@@ -16,7 +16,10 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
-use decypher::hir::ops::{MatchMode, MatchOp, Operation, ProjectOp, SortDirection};
+use decypher::hir::ops::{
+    CreateOp, DeleteOp, FilterOp, ForeachOp, MatchMode, MatchOp, MergeOp, Operation, ProjectOp,
+    SortDirection, SortOp, UnwindOp,
+};
 use decypher::hir::{BindingId, ExprId};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
@@ -195,84 +198,13 @@ impl<'q, A: Access> Executor<'q, A> {
     /// it, which tell a `MATCH` how many rows it must find.
     fn op(&mut self, op: &'q Operation, rows: Vec<Row>, rest: &[Operation]) -> Result<Vec<Row>> {
         match op {
-            Operation::Match(m) => {
-                reject_match_mode(m)?;
-                let limit = self.rows_needed(rest)?;
-                let mut out = Vec::new();
-                for row in &rows {
-                    let remaining = limit.map(|l| l.saturating_sub(out.len()));
-                    if remaining == Some(0) {
-                        break;
-                    }
-
-                    out.extend(self.match_pattern(&m.pattern, row, &m.predicates, remaining)?);
-                }
-
-                Ok(out)
-            }
-            Operation::OptionalMatch(m) => {
-                reject_match_mode(m)?;
-                let mut out = Vec::new();
-                for row in rows {
-                    let matches = self.match_pattern(&m.pattern, &row, &m.predicates, None)?;
-                    if matches.is_empty() {
-                        out.push(pattern::null_unbound(&m.pattern, row));
-                    } else {
-                        out.extend(matches);
-                    }
-                }
-                Ok(out)
-            }
-            Operation::Unwind(u) => {
-                let mut out = Vec::new();
-                for row in rows {
-                    let items = match self.eval(u.expression, &row)? {
-                        Value::Null => continue,
-                        Value::List(items) => items,
-                        other => vec![other],
-                    };
-                    for item in items {
-                        let mut row = row.clone();
-                        row[u.variable.0] = Some(Rc::new(item));
-                        out.push(row);
-                    }
-                }
-                Ok(out)
-            }
-            Operation::Filter(f) => {
-                let mut out = Vec::with_capacity(rows.len());
-                for row in rows {
-                    if self.is_true(f.predicate, &row)? {
-                        out.push(row);
-                    }
-                }
-                Ok(out)
-            }
+            Operation::Match(m) => self.match_rows(m, &rows, rest),
+            Operation::OptionalMatch(m) => self.optional_match(m, rows),
+            Operation::Unwind(u) => self.unwind(u, rows),
+            Operation::Filter(f) => self.filter(f, rows),
             Operation::Project(p) => self.project(p, rows),
-            Operation::Aggregate(a) => self.aggregate(a, rows),
-            Operation::Sort(s) => {
-                let mut keyed = Vec::with_capacity(rows.len());
-                for row in rows {
-                    let keys = s
-                        .items
-                        .iter()
-                        .map(|item| self.eval(item.expression, &row))
-                        .collect::<Result<Vec<_>>>()?;
-                    keyed.push((keys, row));
-                }
-                keyed.sort_by(|(a, _), (b, _)| {
-                    s.items
-                        .iter()
-                        .zip(a.iter().zip(b))
-                        .map(|(item, (x, y))| match item.direction {
-                            SortDirection::Ascending => x.order(y),
-                            SortDirection::Descending => y.order(x),
-                        })
-                        .find(|o| o.is_ne())
-                        .unwrap_or(std::cmp::Ordering::Equal)
-                });
-                Ok(keyed.into_iter().map(|(_, row)| row).collect())
-            }
+            Operation::Aggregate(a) => self.aggregate(a, &rows),
+            Operation::Sort(s) => self.sort(s, rows),
             Operation::Skip(s) => {
                 let n = self.count(s.count, "SKIP")?;
                 Ok(rows.into_iter().skip(n).collect())
@@ -281,60 +213,28 @@ impl<'q, A: Access> Executor<'q, A> {
                 let n = self.count(l.count, "LIMIT")?;
                 Ok(rows.into_iter().take(n).collect())
             }
-            Operation::Create(c) => {
-                let mut out = Vec::with_capacity(rows.len());
-                for mut row in rows {
-                    self.create_pattern(&c.pattern, &mut row, false)?;
-                    out.push(row);
-                }
-                Ok(out)
-            }
-            Operation::Merge(m) => {
-                let mut out = Vec::new();
-                for row in rows {
-                    out.extend(self.merge(m, row)?);
-                }
-                Ok(out)
-            }
+            Operation::Create(c) => self.create(c, rows),
+            Operation::Merge(m) => self.merge_rows(m, rows),
             Operation::Set(s) => {
                 for row in &rows {
                     self.set_items(&s.items, row)?;
                 }
+
                 Ok(rows)
             }
             Operation::Remove(r) => {
                 for row in &rows {
                     self.remove_items(&r.items, row)?;
                 }
+
                 Ok(rows)
             }
             Operation::Delete(d) => {
-                for row in &rows {
-                    for &target in &d.targets {
-                        let value = self.eval(target, row)?;
-                        self.delete(value, d.detach)?;
-                    }
-                }
+                self.delete_rows(d, &rows)?;
                 Ok(rows)
             }
             Operation::Foreach(f) => {
-                for row in &rows {
-                    let items = match self.eval(f.list, row)? {
-                        Value::Null => continue,
-                        Value::List(items) => items,
-                        other => {
-                            return Err(CypherError::TypeMismatch(format!(
-                                "FOREACH expects a list, got {}",
-                                other.type_name()
-                            )));
-                        }
-                    };
-                    for item in items {
-                        let mut inner = row.clone();
-                        inner[f.variable.0] = Some(Rc::new(item));
-                        self.ops(&f.operations, vec![inner])?;
-                    }
-                }
+                self.foreach(f, &rows)?;
                 Ok(rows)
             }
             Operation::Return(_) | Operation::Finish => Ok(rows),
@@ -344,6 +244,165 @@ impl<'q, A: Access> Executor<'q, A> {
             Operation::Union(_) => Err(CypherError::Unsupported("nested UNION".into())),
             Operation::Show(_) => Err(CypherError::Unsupported("SHOW commands".into())),
         }
+    }
+
+    /// `MATCH`: every match of the pattern for each row.
+    ///
+    /// `rest` gives the most rows that the operations after the `MATCH`
+    /// need. The search stops when it has found that many.
+    fn match_rows(&self, m: &MatchOp, rows: &[Row], rest: &[Operation]) -> Result<Vec<Row>> {
+        reject_match_mode(m)?;
+        let limit = self.rows_needed(rest)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let remaining = limit.map(|l| l.saturating_sub(out.len()));
+            if remaining == Some(0) {
+                break;
+            }
+
+            out.extend(self.match_pattern(&m.pattern, row, &m.predicates, remaining)?);
+        }
+
+        Ok(out)
+    }
+
+    /// `OPTIONAL MATCH`: every match of the pattern for each row, or the
+    /// row with the new variables set to `null` when there is no match.
+    fn optional_match(&self, m: &MatchOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        reject_match_mode(m)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let matches = self.match_pattern(&m.pattern, &row, &m.predicates, None)?;
+            if matches.is_empty() {
+                out.push(pattern::null_unbound(&m.pattern, row));
+            } else {
+                out.extend(matches);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// `UNWIND`: one row per item of the list.
+    ///
+    /// A `null` gives no rows. A value that is not a list gives one row.
+    fn unwind(&self, u: &UnwindOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        for row in rows {
+            let items = match self.eval(u.expression, &row)? {
+                Value::Null => continue,
+                Value::List(items) => items,
+                other => vec![other],
+            };
+            for item in items {
+                let mut row = row.clone();
+                row[u.variable.0] = Some(Rc::new(item));
+                out.push(row);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// `WHERE`: keeps the rows for which the predicate is `true`.
+    fn filter(&self, f: &FilterOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for row in rows {
+            if self.is_true(f.predicate, &row)? {
+                out.push(row);
+            }
+        }
+
+        Ok(out)
+    }
+
+    /// `ORDER BY`: a stable sort of the rows by the sort keys.
+    ///
+    /// The executor evaluates the keys once per row, before it sorts.
+    fn sort(&self, s: &SortOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let mut keyed = Vec::with_capacity(rows.len());
+        for row in rows {
+            let keys = s
+                .items
+                .iter()
+                .map(|item| self.eval(item.expression, &row))
+                .collect::<Result<Vec<_>>>()?;
+            keyed.push((keys, row));
+        }
+
+        keyed.sort_by(|(a, _), (b, _)| {
+            s.items
+                .iter()
+                .zip(a.iter().zip(b))
+                .map(|(item, (x, y))| match item.direction {
+                    SortDirection::Ascending => x.order(y),
+                    SortDirection::Descending => y.order(x),
+                })
+                .find(|o| o.is_ne())
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        Ok(keyed.into_iter().map(|(_, row)| row).collect())
+    }
+
+    /// `CREATE`: creates the pattern once per row and binds its new
+    /// elements in the row.
+    fn create(&mut self, c: &CreateOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let mut out = Vec::with_capacity(rows.len());
+        for mut row in rows {
+            self.create_pattern(&c.pattern, &mut row, false)?;
+            out.push(row);
+        }
+
+        Ok(out)
+    }
+
+    /// `MERGE`: the rows of [`Executor::merge`] for each row.
+    fn merge_rows(&mut self, m: &MergeOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        let mut out = Vec::new();
+        for row in rows {
+            out.extend(self.merge(m, row)?);
+        }
+
+        Ok(out)
+    }
+
+    /// `DELETE`: marks the targets of each row for deletion.
+    fn delete_rows(&mut self, d: &DeleteOp, rows: &[Row]) -> Result<()> {
+        for row in rows {
+            for &target in &d.targets {
+                let value = self.eval(target, row)?;
+                self.delete(value, d.detach)?;
+            }
+        }
+
+        Ok(())
+    }
+
+    /// `FOREACH`: runs the inner operations once per list item, each on a
+    /// copy of the row with the variable bound.
+    ///
+    /// A `null` list does nothing. The rows of the inner operations are
+    /// discarded.
+    fn foreach(&mut self, f: &'q ForeachOp, rows: &[Row]) -> Result<()> {
+        for row in rows {
+            let items = match self.eval(f.list, row)? {
+                Value::Null => continue,
+                Value::List(items) => items,
+                other => {
+                    return Err(CypherError::TypeMismatch(format!(
+                        "FOREACH expects a list, got {}",
+                        other.type_name()
+                    )));
+                }
+            };
+            for item in items {
+                let mut inner = row.clone();
+                inner[f.variable.0] = Some(Rc::new(item));
+                self.ops(&f.operations, vec![inner])?;
+            }
+        }
+
+        Ok(())
     }
 
     /// `WITH` / `RETURN` items. Earlier bindings stay in the row: `ORDER BY`
@@ -376,7 +435,7 @@ impl<'q, A: Access> Executor<'q, A> {
     ///
     /// Without grouping keys, no input rows still give one row (for example,
     /// `count(*)` is 0). With grouping keys, no input rows give no rows.
-    fn aggregate(&self, a: &decypher::hir::ops::AggregateOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+    fn aggregate(&self, a: &decypher::hir::ops::AggregateOp, rows: &[Row]) -> Result<Vec<Row>> {
         let mut groups: Vec<(Vec<Value>, Vec<Accumulator>)> = Vec::new();
         let mut index: BTreeMap<Ordered, usize> = BTreeMap::new();
         let new_group = |q: &Unit| {
@@ -393,7 +452,7 @@ impl<'q, A: Access> Executor<'q, A> {
                 })
                 .collect::<Result<Vec<_>>>()
         };
-        for row in &rows {
+        for row in rows {
             let key = a
                 .grouping_keys
                 .iter()

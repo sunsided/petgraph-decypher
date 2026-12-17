@@ -390,7 +390,7 @@ fn to_i64(x: f64) -> Option<i64> {
         clippy::cast_possible_truncation,
         reason = "t is integral and in -2^63..2^63, checked first, so it converts to i64 exactly"
     )]
-    (-TWO_POW_63..TWO_POW_63).contains(&t).then(|| t as i64)
+    (-TWO_POW_63..TWO_POW_63).contains(&t).then_some(t as i64)
 }
 
 /// Parses a float like Java's `Double.parseDouble`, which Neo4j uses: Rust
@@ -695,366 +695,77 @@ fn round_decimal(x: f64, precision: i64, mode: RoundingMode) -> f64 {
 
 /// Calls a scalar function that only needs its argument values. Functions on
 /// graph elements are evaluated by the executor.
+///
+/// # Panics
+///
+/// If `f` is a function that the executor evaluates. The executor never
+/// passes one.
+#[expect(
+    clippy::too_many_lines,
+    reason = "the match names every Scalar variant, so a new variant fails to compile until it has an arm"
+)]
 pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
     use Scalar as S;
+    if let Some(op) = float_op(f) {
+        return float_fn(f.name(), &args, op);
+    }
+
     let name = f.name();
     match f {
         S::Coalesce => Ok(args.into_iter().find(|v| !v.is_null()).unwrap_or_default()),
-        S::Size => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(Value::Integer(int_from_len(l.len()))),
-                Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
-                v => Err(type_error("size", v)),
-            }
-        }
-        S::Head | S::Last => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(if f == S::Head { l.first() } else { l.last() }
-                    .cloned()
-                    .unwrap_or_default()),
-                v => Err(type_error(name, v)),
-            }
-        }
-        S::Tail => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(Value::List(l.iter().skip(1).cloned().collect())),
-                v => Err(type_error("tail", v)),
-            }
-        }
-        S::Reverse => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(Value::List(l.iter().rev().cloned().collect())),
-                Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
-                v => Err(type_error("reverse", v)),
-            }
-        }
-        S::Range => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(CypherError::InvalidQuery(
-                    "range() expects 2 or 3 arguments".into(),
-                ));
-            }
-            if args.iter().any(Value::is_null) {
-                return Ok(Value::Null);
-            }
-            let int = |v: &Value| match v {
-                Value::Integer(i) => Ok(*i),
-                other => Err(CypherError::TypeMismatch(format!(
-                    "range() expects integers, got {}",
-                    other.type_name()
-                ))),
-            };
-            let (start, end) = (int(&args[0])?, int(&args[1])?);
-            let step = args.get(2).map(int).transpose()?.unwrap_or(1);
-            if step == 0 {
-                return Err(CypherError::RuntimeError(
-                    "range() step must not be 0".into(),
-                ));
-            }
-            let mut out = Vec::new();
-            let mut i = start;
-            while (step > 0 && i <= end) || (step < 0 && i >= end) {
-                out.push(Value::Integer(i));
-                match i.checked_add(step) {
-                    Some(next) => i = next,
-                    None => break,
-                }
-            }
-            Ok(Value::List(out))
-        }
-        S::ToBoolean => {
-            arity(name, &args, 1)?;
-            Ok(match &args[0] {
-                Value::Boolean(b) => Value::Boolean(*b),
-                Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                    "true" => Value::Boolean(true),
-                    "false" => Value::Boolean(false),
-                    _ => Value::Null,
-                },
-                Value::Integer(i) => Value::Boolean(*i != 0),
-                Value::Null => Value::Null,
-                v => return Err(type_error("toBoolean", v)),
-            })
-        }
-        S::ToInteger => {
-            arity(name, &args, 1)?;
-            Ok(match &args[0] {
-                Value::Integer(i) => Value::Integer(*i),
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "Neo4j truncates like a Java cast: NaN gives 0 and values out of range saturate, as `as` does"
-                )]
-                Value::Float(x) => Value::Integer(*x as i64),
-                Value::Boolean(b) => Value::Integer(i64::from(*b)),
-                // Unlike `toFloat`, Neo4j does not trim the string first, so
-                // `toInteger(' 42')` is `null`.
-                Value::String(s) => match (s.parse::<i64>(), parse_float(s)) {
-                    (Ok(i), _) => Value::Integer(i),
-                    (Err(_), None) => Value::Null,
-                    (Err(_), Some(x)) if !x.is_finite() => Value::Null,
-                    // Neo4j reports a finite number that does not fit an integer.
-                    (Err(_), Some(x)) => match to_i64(x) {
-                        Some(i) => Value::Integer(i),
-                        None => {
-                            return Err(CypherError::TypeMismatch(format!(
-                                "integer, {s}, is too large"
-                            )));
-                        }
-                    },
-                },
-                Value::Null => Value::Null,
-                v => return Err(type_error("toInteger", v)),
-            })
-        }
-        S::ToFloat => {
-            arity(name, &args, 1)?;
-            Ok(match &args[0] {
-                Value::Integer(i) => Value::Float(float_from_int(*i)),
-                Value::Float(x) => Value::Float(*x),
-                Value::String(s) => parse_float(s.trim()).map_or(Value::Null, Value::Float),
-                Value::Null => Value::Null,
-                v => return Err(type_error("toFloat", v)),
-            })
-        }
-        S::ToString => {
-            arity(name, &args, 1)?;
-            Ok(match &args[0] {
-                Value::String(s) => Value::String(s.clone()),
-                Value::Integer(i) => Value::String(i.to_string()),
-                Value::Float(x) => Value::String(format_float(*x)),
-                Value::Boolean(b) => Value::String(b.to_string()),
-                Value::Null => Value::Null,
-                v => return Err(type_error("toString", v)),
-            })
-        }
+        S::Size => size(name, &args),
+        S::Head | S::Last => head_or_last(f, &args),
+        S::Tail => tail(name, &args),
+        S::Reverse => reverse(name, &args),
+        S::Range => range(&args),
+        S::ToBoolean => to_boolean(name, &args),
+        S::ToInteger => to_integer(name, &args),
+        S::ToFloat => to_float(name, &args),
+        S::ToString => to_cypher_string(name, &args),
         S::ToUpper => string_fn(name, &args, str::to_uppercase),
         S::ToLower => string_fn(name, &args, str::to_lowercase),
         S::Trim | S::LTrim | S::RTrim | S::BTrim => trim(f, &args),
-        S::Substring => {
-            if !(2..=3).contains(&args.len()) {
-                return Err(CypherError::InvalidQuery(
-                    "substring() expects 2 or 3 arguments".into(),
-                ));
-            }
-            if args.iter().any(Value::is_null) {
-                return Ok(Value::Null);
-            }
-            let s = match &args[0] {
-                Value::String(s) => s,
-                v => return Err(type_error("substring", v)),
-            };
-            // Neo4j checks the indices only for a non-empty string.
-            if s.is_empty() {
-                return Ok(Value::String(String::new()));
-            }
-            let start = int_arg("substring", &args[1])?.unwrap_or(0);
-            let len = args
-                .get(2)
-                .map(|v| int_arg("substring", v))
-                .transpose()?
-                .flatten();
-            if start < 0 || len.is_some_and(|l| l < 0) {
-                return Err(CypherError::RuntimeError(
-                    "substring() expects non-negative start and length".into(),
-                ));
-            }
-            // Saturates: a start or length beyond usize::MAX passes the end
-            // of any string.
-            let saturate = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
-            let chars = s.chars().skip(saturate(start));
-            Ok(Value::String(match len {
-                Some(l) => chars.take(saturate(l)).collect(),
-                None => chars.collect(),
-            }))
-        }
-        S::Left | S::Right => {
-            arity(name, &args, 2)?;
-            if args.iter().any(Value::is_null) {
-                return Ok(Value::Null);
-            }
-            let s = match &args[0] {
-                Value::String(s) => s,
-                v => return Err(type_error(name, v)),
-            };
-            // Neo4j checks the length of `left` only for a non-empty string.
-            if f == S::Left && s.is_empty() {
-                return Ok(Value::String(String::new()));
-            }
-            // Not `null`: checked above.
-            let n = int_arg(name, &args[1])?.unwrap_or_default();
-            let Ok(n) = usize::try_from(n) else {
-                return Err(CypherError::RuntimeError(format!(
-                    "{name}() expects a non-negative length"
-                )));
-            };
-            let count = s.chars().count();
-            Ok(Value::String(if f == S::Left {
-                s.chars().take(n).collect()
-            } else {
-                s.chars().skip(count.saturating_sub(n)).collect()
-            }))
-        }
-        S::Replace => {
-            arity(name, &args, 3)?;
-            match (&args[0], &args[1], &args[2]) {
-                (Value::String(s), Value::String(from), Value::String(to)) => {
-                    Ok(Value::String(s.replace(from.as_str(), to)))
-                }
-                (a, b, c) if a.is_null() || b.is_null() || c.is_null() => Ok(Value::Null),
-                (v, _, _) => Err(type_error("replace", v)),
-            }
-        }
-        S::Split => {
-            arity(name, &args, 2)?;
-            match (&args[0], &args[1]) {
-                (Value::String(s), Value::String(sep)) => Ok(Value::List(split_any(s, &[sep]))),
-                (a, b) if a.is_null() || b.is_null() => Ok(Value::Null),
-                (Value::String(s), Value::List(seps)) => {
-                    let mut delimiters = Vec::with_capacity(seps.len());
-                    for sep in seps {
-                        match sep {
-                            Value::String(d) => delimiters.push(d.as_str()),
-                            Value::Null => return Ok(Value::Null),
-                            v => return Err(type_error("split", v)),
-                        }
-                    }
-                    Ok(Value::List(split_any(s, &delimiters)))
-                }
-                (v, _) => Err(type_error("split", v)),
-            }
-        }
-        S::Abs => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::Integer(i) => i
-                    .checked_abs()
-                    .map(Value::Integer)
-                    .ok_or_else(|| CypherError::RuntimeError("integer overflow".into())),
-                Value::Float(x) => Ok(Value::Float(x.abs())),
-                v => Err(type_error("abs", v)),
-            }
-        }
-        S::Sign => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::Integer(i) => Ok(Value::Integer(i.signum())),
-                // Neo4j gives 0 for NaN as for zero.
-                Value::Float(x) if *x == 0.0 || x.is_nan() => Ok(Value::Integer(0)),
-                Value::Float(x) => Ok(Value::Integer(if *x > 0.0 { 1 } else { -1 })),
-                v => Err(type_error("sign", v)),
-            }
-        }
-        S::Ceil => float_fn(name, &args, f64::ceil),
-        S::Floor => float_fn(name, &args, f64::floor),
+        S::Substring => substring(&args),
+        S::Left | S::Right => left_or_right(f, &args),
+        S::Replace => replace(name, &args),
+        S::Split => split(name, &args),
+        S::Abs => abs(name, &args),
+        S::Sign => sign(name, &args),
         S::Round => round(&args),
-        S::Sqrt => float_fn(name, &args, f64::sqrt),
-        S::Exp => float_fn(name, &args, f64::exp),
-        S::Log => float_fn(name, &args, f64::ln),
-        S::Log10 => float_fn(name, &args, f64::log10),
-        S::Sin => float_fn(name, &args, f64::sin),
-        S::Cos => float_fn(name, &args, f64::cos),
-        S::Tan => float_fn(name, &args, f64::tan),
-        S::Cot => float_fn(name, &args, |x| 1.0 / x.tan()),
-        S::Asin => float_fn(name, &args, f64::asin),
-        S::Acos => float_fn(name, &args, f64::acos),
-        S::Atan => float_fn(name, &args, f64::atan),
-        S::Degrees => float_fn(name, &args, f64::to_degrees),
-        S::Radians => float_fn(name, &args, f64::to_radians),
-        S::Haversin => float_fn(name, &args, |x| (1.0 - x.cos()) / 2.0),
-        S::Atan2 => {
-            arity(name, &args, 2)?;
-            match (args[0].as_f64(), args[1].as_f64()) {
-                (Some(y), Some(x)) => Ok(Value::Float(y.atan2(x))),
-                _ if args[0].is_null() || args[1].is_null() => Ok(Value::Null),
-                _ => Err(type_error("atan2", &args[0])),
-            }
-        }
+        S::Atan2 => atan2(name, &args),
         S::E => Ok(Value::Float(std::f64::consts::E)),
         S::Pi => Ok(Value::Float(std::f64::consts::PI)),
-        S::Rand => rand(),
+        S::Rand => Ok(rand()),
         S::ToBooleanOrNull | S::ToIntegerOrNull | S::ToFloatOrNull | S::ToStringOrNull => {
-            arity(name, &args, 1)?;
-            let value = args.into_iter().next().unwrap_or_default();
-            convert_or_null(conversion(f), value)
+            to_or_null(f, args)
         }
-        S::ToBooleanList | S::ToIntegerList | S::ToFloatList | S::ToStringList => {
-            arity(name, &args, 1)?;
-            match args.into_iter().next().unwrap_or_default() {
-                Value::Null => Ok(Value::Null),
-                Value::List(items) => Ok(Value::List(
-                    items
-                        .into_iter()
-                        .map(|v| convert_or_null(conversion(f), v))
-                        .collect::<Result<_, _>>()?,
-                )),
-                v => Err(type_error(name, &v)),
-            }
-        }
-        S::IsEmpty => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(Value::Boolean(l.is_empty())),
-                Value::Map(m) => Ok(Value::Boolean(m.is_empty())),
-                Value::String(s) => Ok(Value::Boolean(s.is_empty())),
-                v => Err(type_error(name, v)),
-            }
-        }
-        S::IsNaN => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::Integer(_) => Ok(Value::Boolean(false)),
-                Value::Float(x) => Ok(Value::Boolean(x.is_nan())),
-                v => Err(type_error(name, v)),
-            }
-        }
-        S::CharLength => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
-                v => Err(type_error(name, v)),
-            }
-        }
-        // Derived from the index, so like `id()` it changes when a `DELETE` on
-        // a `petgraph::Graph` moves another element into a freed slot.
-        S::ElementId => {
-            arity(name, &args, 1)?;
-            match &args[0] {
-                Value::Null => Ok(Value::Null),
-                Value::Node(n) => Ok(Value::String(format!("node:{}", n.index()))),
-                Value::Relationship(e) => Ok(Value::String(format!("relationship:{}", e.index()))),
-                v => Err(type_error(name, v)),
-            }
-        }
+        S::ToBooleanList | S::ToIntegerList | S::ToFloatList | S::ToStringList => to_list(f, args),
+        S::IsEmpty => is_empty(name, &args),
+        S::IsNaN => is_nan(name, &args),
+        S::CharLength => char_length(name, &args),
+        S::ElementId => element_id(name, &args),
         S::ValueType => {
-            arity(name, &args, 1)?;
-            Ok(Value::String(super::value_type::value_type(&args[0])))
+            arity(name, &args, 1).map(|()| Value::String(super::value_type::value_type(&args[0])))
         }
-        S::RandomUuid => {
-            arity(name, &args, 0)?;
-            Ok(Value::String(random_uuid()))
-        }
-        S::NullIf => {
-            arity(name, &args, 2)?;
-            let mut args = args.into_iter();
-            let (a, b) = (
-                args.next().unwrap_or_default(),
-                args.next().unwrap_or_default(),
-            );
-            Ok(if a.equivalent(&b) { Value::Null } else { a })
-        }
+        S::RandomUuid => arity(name, &args, 0).map(|()| Value::String(random_uuid())),
+        S::NullIf => null_if(name, args),
+        // `float_op` above handles these.
+        S::Acos
+        | S::Asin
+        | S::Atan
+        | S::Ceil
+        | S::Cos
+        | S::Cot
+        | S::Degrees
+        | S::Exp
+        | S::Floor
+        | S::Haversin
+        | S::Log
+        | S::Log10
+        | S::Radians
+        | S::Sin
+        | S::Sqrt
+        | S::Tan => unreachable!("{f:?} is a unary float function, handled by float_op"),
         S::Exists
         | S::Id
         | S::Labels
@@ -1066,8 +777,604 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
         | S::Nodes
         | S::Relationships
         | S::Length
-        | S::Timestamp => unreachable!("evaluated by the executor"),
+        | S::Timestamp => {
+            unreachable!("{f:?} is evaluated by the executor")
+        }
     }
+}
+
+/// The float operation behind a unary float function, or `None` for any other function.
+///
+/// [`call`] applies the operation through [`float_fn`].
+fn float_op(f: Scalar) -> Option<fn(f64) -> f64> {
+    use Scalar as S;
+    Some(match f {
+        S::Ceil => f64::ceil,
+        S::Floor => f64::floor,
+        S::Sqrt => f64::sqrt,
+        S::Exp => f64::exp,
+        S::Log => f64::ln,
+        S::Log10 => f64::log10,
+        S::Sin => f64::sin,
+        S::Cos => f64::cos,
+        S::Tan => f64::tan,
+        S::Cot => |x| 1.0 / x.tan(),
+        S::Asin => f64::asin,
+        S::Acos => f64::acos,
+        S::Atan => f64::atan,
+        S::Degrees => f64::to_degrees,
+        S::Radians => f64::to_radians,
+        S::Haversin => |x| (1.0 - x.cos()) / 2.0,
+        _ => return None,
+    })
+}
+
+/// `size(x)`: the number of elements of a list, or of characters of a string.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a list or a string.
+fn size(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(l) => Ok(Value::Integer(int_from_len(l.len()))),
+        Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
+        v => Err(type_error("size", v)),
+    }
+}
+
+/// `head(l)` and `last(l)`: the first or the last element of a list.
+///
+/// An empty list gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a list.
+fn head_or_last(f: Scalar, args: &[Value]) -> Result<Value, CypherError> {
+    let name = f.name();
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(l) => Ok(if f == Scalar::Head {
+            l.first()
+        } else {
+            l.last()
+        }
+        .cloned()
+        .unwrap_or_default()),
+        v => Err(type_error(name, v)),
+    }
+}
+
+/// `tail(l)`: the list without its first element.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a list.
+fn tail(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(l) => Ok(Value::List(l.iter().skip(1).cloned().collect())),
+        v => Err(type_error("tail", v)),
+    }
+}
+
+/// `reverse(x)`: a list or a string in reverse order.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a list or a string.
+fn reverse(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(l) => Ok(Value::List(l.iter().rev().cloned().collect())),
+        Value::String(s) => Ok(Value::String(s.chars().rev().collect())),
+        v => Err(type_error("reverse", v)),
+    }
+}
+
+/// `range(start, end[, step])`: the integers from `start` to `end`, both included.
+///
+/// A `null` argument gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for fewer than 2 or more than 3 arguments,
+/// [`CypherError::TypeMismatch`] for an argument that is not an integer, and
+/// [`CypherError::RuntimeError`] for a step of 0.
+fn range(args: &[Value]) -> Result<Value, CypherError> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(CypherError::InvalidQuery(
+            "range() expects 2 or 3 arguments".into(),
+        ));
+    }
+
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+
+    let (start, end) = (range_int(&args[0])?, range_int(&args[1])?);
+    let step = args.get(2).map(range_int).transpose()?.unwrap_or(1);
+    if step == 0 {
+        return Err(CypherError::RuntimeError(
+            "range() step must not be 0".into(),
+        ));
+    }
+
+    Ok(Value::List(range_values(start, end, step)))
+}
+
+/// Reads one integer argument of `range`.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not an integer.
+fn range_int(value: &Value) -> Result<i64, CypherError> {
+    match value {
+        Value::Integer(i) => Ok(*i),
+        other => Err(CypherError::TypeMismatch(format!(
+            "range() expects integers, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// The integers from `start` to `end`, both included, in steps of `step`.
+///
+/// `step` must not be 0. The sequence stops before an `i64` overflow.
+fn range_values(start: i64, end: i64, step: i64) -> Vec<Value> {
+    let mut out = Vec::new();
+    let mut i = start;
+    while (step > 0 && i <= end) || (step < 0 && i >= end) {
+        out.push(Value::Integer(i));
+        match i.checked_add(step) {
+            Some(next) => i = next,
+            None => break,
+        }
+    }
+
+    out
+}
+
+/// `toBoolean(x)`: a boolean from a boolean, string or integer.
+///
+/// An unknown string gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument of any other type.
+fn to_boolean(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    Ok(match &args[0] {
+        Value::Boolean(b) => Value::Boolean(*b),
+        Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
+            "true" => Value::Boolean(true),
+            "false" => Value::Boolean(false),
+            _ => Value::Null,
+        },
+        Value::Integer(i) => Value::Boolean(*i != 0),
+        Value::Null => Value::Null,
+        v => return Err(type_error("toBoolean", v)),
+    })
+}
+
+/// `toInteger(x)`: an integer from a number, boolean or string.
+///
+/// A float truncates. An unknown string gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument of any other type, or for a
+/// string with a finite number out of the `i64` range.
+fn to_integer(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    Ok(match &args[0] {
+        Value::Integer(i) => Value::Integer(*i),
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "Neo4j truncates like a Java cast: NaN gives 0 and values out of range saturate, as `as` does"
+        )]
+        Value::Float(x) => Value::Integer(*x as i64),
+        Value::Boolean(b) => Value::Integer(i64::from(*b)),
+        Value::String(s) => string_to_integer(s)?,
+        Value::Null => Value::Null,
+        v => return Err(type_error("toInteger", v)),
+    })
+}
+
+/// Parses the string argument of `toInteger`.
+///
+/// An integer string gives that integer. A float string truncates. Any other
+/// string, and a string with an infinite or NaN number, gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a finite number out of the `i64` range,
+/// as Neo4j reports it.
+fn string_to_integer(s: &str) -> Result<Value, CypherError> {
+    // Unlike `toFloat`, Neo4j does not trim the string first, so
+    // `toInteger(' 42')` is `null`.
+    Ok(match (s.parse::<i64>(), parse_float(s)) {
+        (Ok(i), _) => Value::Integer(i),
+        (Err(_), None) => Value::Null,
+        (Err(_), Some(x)) if !x.is_finite() => Value::Null,
+        // Neo4j reports a finite number that does not fit an integer.
+        (Err(_), Some(x)) => match to_i64(x) {
+            Some(i) => Value::Integer(i),
+            None => {
+                return Err(CypherError::TypeMismatch(format!(
+                    "integer, {s}, is too large"
+                )));
+            }
+        },
+    })
+}
+
+/// `toFloat(x)`: a float from a number or string.
+///
+/// An unknown string gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument of any other type.
+fn to_float(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    Ok(match &args[0] {
+        Value::Integer(i) => Value::Float(float_from_int(*i)),
+        Value::Float(x) => Value::Float(*x),
+        Value::String(s) => parse_float(s.trim()).map_or(Value::Null, Value::Float),
+        Value::Null => Value::Null,
+        v => return Err(type_error("toFloat", v)),
+    })
+}
+
+/// `toString(x)`: the string form of a string, number or boolean.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument of any other type.
+fn to_cypher_string(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    Ok(match &args[0] {
+        Value::String(s) => Value::String(s.clone()),
+        Value::Integer(i) => Value::String(i.to_string()),
+        Value::Float(x) => Value::String(format_float(*x)),
+        Value::Boolean(b) => Value::String(b.to_string()),
+        Value::Null => Value::Null,
+        v => return Err(type_error("toString", v)),
+    })
+}
+
+/// The `…OrNull` conversions: the plain conversion, but `null` for a value of
+/// a type it cannot convert.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and any
+/// error of the plain conversion other than [`CypherError::TypeMismatch`].
+fn to_or_null(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
+    arity(f.name(), &args, 1)?;
+    let value = args.into_iter().next().unwrap_or_default();
+    convert_or_null(conversion(f), value)
+}
+
+/// The `…List` conversions: each element of a list through the `…OrNull` conversion.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1,
+/// [`CypherError::TypeMismatch`] for an argument that is not a list, and any
+/// error of the conversion other than [`CypherError::TypeMismatch`].
+fn to_list(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
+    let name = f.name();
+    arity(name, &args, 1)?;
+    match args.into_iter().next().unwrap_or_default() {
+        Value::Null => Ok(Value::Null),
+        Value::List(items) => Ok(Value::List(
+            items
+                .into_iter()
+                .map(|v| convert_or_null(conversion(f), v))
+                .collect::<Result<_, _>>()?,
+        )),
+        v => Err(type_error(name, &v)),
+    }
+}
+
+/// `substring(s, start[, length])`: a part of the string, in characters from index 0.
+///
+/// A `null` argument gives `null`. A start or length past the end stops at the
+/// end of the string.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for fewer than 2 or more than 3 arguments,
+/// [`CypherError::TypeMismatch`] for an argument of the wrong type, and
+/// [`CypherError::RuntimeError`] for a negative start or length on a
+/// non-empty string.
+fn substring(args: &[Value]) -> Result<Value, CypherError> {
+    if !(2..=3).contains(&args.len()) {
+        return Err(CypherError::InvalidQuery(
+            "substring() expects 2 or 3 arguments".into(),
+        ));
+    }
+
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+
+    let s = match &args[0] {
+        Value::String(s) => s,
+        v => return Err(type_error("substring", v)),
+    };
+    // Neo4j checks the indices only for a non-empty string.
+    if s.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+
+    let start = int_arg("substring", &args[1])?.unwrap_or(0);
+    let len = args
+        .get(2)
+        .map(|v| int_arg("substring", v))
+        .transpose()?
+        .flatten();
+    if start < 0 || len.is_some_and(|l| l < 0) {
+        return Err(CypherError::RuntimeError(
+            "substring() expects non-negative start and length".into(),
+        ));
+    }
+
+    // Saturates: a start or length beyond usize::MAX passes the end
+    // of any string.
+    let saturate = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
+    let chars = s.chars().skip(saturate(start));
+    Ok(Value::String(match len {
+        Some(l) => chars.take(saturate(l)).collect(),
+        None => chars.collect(),
+    }))
+}
+
+/// `left(s, n)` and `right(s, n)`: the first or the last `n` characters of the string.
+///
+/// A `null` argument gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 2,
+/// [`CypherError::TypeMismatch`] for an argument of the wrong type, and
+/// [`CypherError::RuntimeError`] for a negative length (for `left`, only on a
+/// non-empty string).
+fn left_or_right(f: Scalar, args: &[Value]) -> Result<Value, CypherError> {
+    let name = f.name();
+    arity(name, args, 2)?;
+    if args.iter().any(Value::is_null) {
+        return Ok(Value::Null);
+    }
+
+    let s = match &args[0] {
+        Value::String(s) => s,
+        v => return Err(type_error(name, v)),
+    };
+    // Neo4j checks the length of `left` only for a non-empty string.
+    if f == Scalar::Left && s.is_empty() {
+        return Ok(Value::String(String::new()));
+    }
+
+    // Not `null`: checked above.
+    let n = int_arg(name, &args[1])?.unwrap_or_default();
+    let Ok(n) = usize::try_from(n) else {
+        return Err(CypherError::RuntimeError(format!(
+            "{name}() expects a non-negative length"
+        )));
+    };
+
+    let count = s.chars().count();
+    Ok(Value::String(if f == Scalar::Left {
+        s.chars().take(n).collect()
+    } else {
+        s.chars().skip(count.saturating_sub(n)).collect()
+    }))
+}
+
+/// `replace(s, from, to)`: the string with every `from` replaced by `to`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 3, and
+/// [`CypherError::TypeMismatch`] for a non-null argument that is not a string.
+fn replace(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 3)?;
+    match (&args[0], &args[1], &args[2]) {
+        (Value::String(s), Value::String(from), Value::String(to)) => {
+            Ok(Value::String(s.replace(from.as_str(), to)))
+        }
+        (a, b, c) if a.is_null() || b.is_null() || c.is_null() => Ok(Value::Null),
+        (v, _, _) => Err(type_error("replace", v)),
+    }
+}
+
+/// `split(s, delimiter)`: the parts of the string between the delimiters, as a list.
+///
+/// The delimiter is a string or a list of strings. See [`split_any`].
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 2, and
+/// [`CypherError::TypeMismatch`] for an argument of the wrong type.
+fn split(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 2)?;
+    match (&args[0], &args[1]) {
+        (Value::String(s), Value::String(sep)) => Ok(Value::List(split_any(s, &[sep]))),
+        (a, b) if a.is_null() || b.is_null() => Ok(Value::Null),
+        (Value::String(s), Value::List(seps)) => split_by_list(s, seps),
+        (v, _) => Err(type_error("split", v)),
+    }
+}
+
+/// `split(s, delimiters)` for a list of delimiters.
+///
+/// A `null` delimiter gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a delimiter that is not a string.
+fn split_by_list(s: &str, seps: &[Value]) -> Result<Value, CypherError> {
+    let mut delimiters = Vec::with_capacity(seps.len());
+    for sep in seps {
+        match sep {
+            Value::String(d) => delimiters.push(d.as_str()),
+            Value::Null => return Ok(Value::Null),
+            v => return Err(type_error("split", v)),
+        }
+    }
+
+    Ok(Value::List(split_any(s, &delimiters)))
+}
+
+/// `abs(x)`: the absolute value of a number.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1,
+/// [`CypherError::RuntimeError`] for `abs` of `i64::MIN`, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a number.
+fn abs(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Integer(i) => i
+            .checked_abs()
+            .map(Value::Integer)
+            .ok_or_else(|| CypherError::RuntimeError("integer overflow".into())),
+        Value::Float(x) => Ok(Value::Float(x.abs())),
+        v => Err(type_error("abs", v)),
+    }
+}
+
+/// `sign(x)`: the sign of a number as `-1`, `0` or `1`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a number.
+fn sign(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Integer(i) => Ok(Value::Integer(i.signum())),
+        // Neo4j gives 0 for NaN as for zero.
+        Value::Float(x) if *x == 0.0 || x.is_nan() => Ok(Value::Integer(0)),
+        Value::Float(x) => Ok(Value::Integer(if *x > 0.0 { 1 } else { -1 })),
+        v => Err(type_error("sign", v)),
+    }
+}
+
+/// `atan2(y, x)`: the arctangent of `y / x` in radians.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 2, and
+/// [`CypherError::TypeMismatch`] for a non-null argument that is not a number.
+fn atan2(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 2)?;
+    match (args[0].as_f64(), args[1].as_f64()) {
+        (Some(y), Some(x)) => Ok(Value::Float(y.atan2(x))),
+        _ if args[0].is_null() || args[1].is_null() => Ok(Value::Null),
+        _ => Err(type_error("atan2", &args[0])),
+    }
+}
+
+/// `isEmpty(x)`: whether a list, map or string is empty.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument of any other type.
+fn is_empty(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::List(l) => Ok(Value::Boolean(l.is_empty())),
+        Value::Map(m) => Ok(Value::Boolean(m.is_empty())),
+        Value::String(s) => Ok(Value::Boolean(s.is_empty())),
+        v => Err(type_error(name, v)),
+    }
+}
+
+/// `isNaN(x)`: whether a number is NaN. Always `false` for an integer.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a number.
+fn is_nan(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Integer(_) => Ok(Value::Boolean(false)),
+        Value::Float(x) => Ok(Value::Boolean(x.is_nan())),
+        v => Err(type_error(name, v)),
+    }
+}
+
+/// `char_length(s)`: the number of characters of a string.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a string.
+fn char_length(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
+        v => Err(type_error(name, v)),
+    }
+}
+
+/// `elementId(x)`: a string ID of a node or relationship, e.g. `node:3`.
+///
+/// Derived from the index, so like `id()` it changes when a `DELETE` on a
+/// `petgraph::Graph` moves another element into a freed slot.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1, and
+/// [`CypherError::TypeMismatch`] for an argument that is not a node or a relationship.
+fn element_id(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    arity(name, args, 1)?;
+    match &args[0] {
+        Value::Null => Ok(Value::Null),
+        Value::Node(n) => Ok(Value::String(format!("node:{}", n.index()))),
+        Value::Relationship(e) => Ok(Value::String(format!("relationship:{}", e.index()))),
+        v => Err(type_error(name, v)),
+    }
+}
+
+/// `nullIf(a, b)`: `null` when `a` equals `b`, else `a`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 2.
+fn null_if(name: &str, args: Vec<Value>) -> Result<Value, CypherError> {
+    arity(name, &args, 2)?;
+    let mut args = args.into_iter();
+    let (a, b) = (
+        args.next().unwrap_or_default(),
+        args.next().unwrap_or_default(),
+    );
+
+    Ok(if a.equivalent(&b) { Value::Null } else { a })
 }
 
 /// 64 random bits. Not cryptographic: every `RandomState` gets fresh `SipHash`
@@ -1078,7 +1385,7 @@ fn random_u64() -> u64 {
 }
 
 /// A uniform float in `[0, 1)`.
-fn rand() -> Result<Value, CypherError> {
+fn rand() -> Value {
     /// 2^53, the number of distinct 53-bit values.
     const SCALE: f64 = 9_007_199_254_740_992.0;
     #[expect(
@@ -1086,7 +1393,7 @@ fn rand() -> Result<Value, CypherError> {
         reason = "a 53-bit integer is exact in f64"
     )]
     let bits = (random_u64() >> 11) as f64;
-    Ok(Value::Float(bits / SCALE))
+    Value::Float(bits / SCALE)
 }
 
 /// A random (version 4) UUID, lowercase and hyphenated. Random enough to be
@@ -1169,12 +1476,6 @@ impl Accumulator {
     /// outside `0.0..=1.0`.
     pub(crate) fn finish(self) -> Result<Value, CypherError> {
         use Aggregate as A;
-        let numbers = |name: &str| {
-            self.values
-                .iter()
-                .map(|v| v.as_f64().ok_or_else(|| type_error(name, v)))
-                .collect::<Result<Vec<f64>, _>>()
-        };
         Ok(match self.function {
             A::Count => Value::Integer(self.count),
             A::Collect => Value::List(self.values),
@@ -1188,94 +1489,175 @@ impl Accumulator {
                 .into_iter()
                 .max_by(Value::order)
                 .unwrap_or_default(),
-            A::Sum => {
-                if self.values.iter().all(|v| matches!(v, Value::Integer(_))) {
-                    let mut sum: i64 = 0;
-                    for v in &self.values {
-                        if let Value::Integer(i) = v {
-                            sum = sum.checked_add(*i).ok_or_else(|| {
-                                CypherError::RuntimeError("integer overflow".into())
-                            })?;
-                        }
-                    }
-                    Value::Integer(sum)
-                } else {
-                    Value::Float(numbers("sum")?.iter().sum())
-                }
-            }
-            A::Avg => {
-                let xs = numbers("avg")?;
-                if xs.is_empty() {
-                    Value::Null
-                } else {
-                    Value::Float(xs.iter().sum::<f64>() / float_from_len(xs.len()))
-                }
-            }
-            A::StDev | A::StDevP | A::Var | A::VarP => {
-                let xs = numbers(self.function.name())?;
-                if xs.is_empty() {
-                    return Ok(Value::Null);
-                }
-                let n = float_from_len(xs.len());
-                // Sample statistics divide by n - 1, population ones by n.
-                let denominator = if matches!(self.function, A::StDev | A::Var) {
-                    n - 1.0
-                } else {
-                    n
-                };
-                let var = if denominator <= 0.0 {
-                    0.0
-                } else {
-                    let mean = xs.iter().sum::<f64>() / n;
-                    xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / denominator
-                };
-                Value::Float(if matches!(self.function, A::Var | A::VarP) {
-                    var
-                } else {
-                    var.sqrt()
-                })
-            }
+            A::Sum => sum(&self.values)?,
+            A::Avg => avg(&self.values)?,
+            A::StDev | A::StDevP | A::Var | A::VarP => deviation(self.function, &self.values)?,
             A::PercentileCont | A::PercentileDisc => {
-                let p = match &self.percentile {
-                    Some(v) => v.as_f64().ok_or_else(|| type_error("percentile", v))?,
-                    None => return Ok(Value::Null),
-                };
-                if !(0.0..=1.0).contains(&p) {
-                    return Err(CypherError::RuntimeError(
-                        "percentile must be between 0.0 and 1.0".into(),
-                    ));
-                }
-                if self.values.is_empty() {
-                    return Ok(Value::Null);
-                }
-                if self.function == A::PercentileDisc {
-                    // Returns one of the inputs, so no float round trip.
-                    if let Some(v) = self.values.iter().find(|v| v.as_f64().is_none()) {
-                        return Err(type_error("percentile", v));
-                    }
-                    let mut values = self.values;
-                    values.sort_by(Value::order);
-                    let idx =
-                        rank_index((p * float_from_len(values.len())).ceil()).saturating_sub(1);
-                    values.swap_remove(idx.min(values.len() - 1))
-                } else {
-                    let mut xs = numbers("percentile")?;
-                    xs.sort_by(f64::total_cmp);
-                    let rank = p * float_from_len(xs.len() - 1);
-                    let (lo, hi) = (rank_index(rank.floor()), rank_index(rank.ceil()));
-                    if lo == hi {
-                        // An exact rank returns that input as it is, an integer
-                        // staying an integer, as Neo4j does.
-                        let mut values = self.values;
-                        values.sort_by(Value::order);
-                        values.swap_remove(lo)
-                    } else {
-                        Value::Float(xs[lo] + (xs[hi] - xs[lo]) * (rank - float_from_len(lo)))
-                    }
-                }
+                percentile(self.function, self.values, self.percentile.as_ref())?
             }
         })
     }
+}
+
+/// The values of a numeric aggregate `name` as floats.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn numbers(name: &str, values: &[Value]) -> Result<Vec<f64>, CypherError> {
+    values
+        .iter()
+        .map(|v| v.as_f64().ok_or_else(|| type_error(name, v)))
+        .collect()
+}
+
+/// `sum(x)`: an integer for integer input, else a float. `0` for no values.
+///
+/// # Errors
+///
+/// [`CypherError::RuntimeError`] for an integer overflow, and
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn sum(values: &[Value]) -> Result<Value, CypherError> {
+    if !values.iter().all(|v| matches!(v, Value::Integer(_))) {
+        return Ok(Value::Float(numbers("sum", values)?.iter().sum()));
+    }
+
+    let mut sum: i64 = 0;
+    for v in values {
+        if let Value::Integer(i) = v {
+            sum = sum
+                .checked_add(*i)
+                .ok_or_else(|| CypherError::RuntimeError("integer overflow".into()))?;
+        }
+    }
+
+    Ok(Value::Integer(sum))
+}
+
+/// `avg(x)`: the arithmetic mean as a float. `null` for no values.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn avg(values: &[Value]) -> Result<Value, CypherError> {
+    let xs = numbers("avg", values)?;
+    if xs.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    Ok(Value::Float(
+        xs.iter().sum::<f64>() / float_from_len(xs.len()),
+    ))
+}
+
+/// `stDev`, `stDevP`, `var` and `varP`: the sample or population standard
+/// deviation or variance. `null` for no values.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn deviation(function: Aggregate, values: &[Value]) -> Result<Value, CypherError> {
+    use Aggregate as A;
+    let xs = numbers(function.name(), values)?;
+    if xs.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    let n = float_from_len(xs.len());
+    // Sample statistics divide by n - 1, population ones by n.
+    let denominator = if matches!(function, A::StDev | A::Var) {
+        n - 1.0
+    } else {
+        n
+    };
+    let var = if denominator <= 0.0 {
+        0.0
+    } else {
+        let mean = xs.iter().sum::<f64>() / n;
+        xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / denominator
+    };
+
+    Ok(Value::Float(if matches!(function, A::Var | A::VarP) {
+        var
+    } else {
+        var.sqrt()
+    }))
+}
+
+/// `percentileCont` and `percentileDisc`: the percentile `p` of the values.
+///
+/// No percentile, or no values, gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a percentile or a value that is not a
+/// number, and [`CypherError::RuntimeError`] for a percentile outside `0.0..=1.0`.
+fn percentile(
+    function: Aggregate,
+    values: Vec<Value>,
+    percentile: Option<&Value>,
+) -> Result<Value, CypherError> {
+    let p = match percentile {
+        Some(v) => v.as_f64().ok_or_else(|| type_error("percentile", v))?,
+        None => return Ok(Value::Null),
+    };
+    if !(0.0..=1.0).contains(&p) {
+        return Err(CypherError::RuntimeError(
+            "percentile must be between 0.0 and 1.0".into(),
+        ));
+    }
+
+    if values.is_empty() {
+        return Ok(Value::Null);
+    }
+
+    if function == Aggregate::PercentileDisc {
+        percentile_disc(values, p)
+    } else {
+        percentile_cont(values, p)
+    }
+}
+
+/// `percentileDisc`: the input value at the percentile `p`, with `p` in
+/// `0.0..=1.0` and at least one value.
+///
+/// Returns one of the inputs, so no float round trip.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn percentile_disc(mut values: Vec<Value>, p: f64) -> Result<Value, CypherError> {
+    if let Some(v) = values.iter().find(|v| v.as_f64().is_none()) {
+        return Err(type_error("percentile", v));
+    }
+
+    values.sort_by(Value::order);
+    let idx = rank_index((p * float_from_len(values.len())).ceil()).saturating_sub(1);
+
+    Ok(values.swap_remove(idx.min(values.len() - 1)))
+}
+
+/// `percentileCont`: the percentile `p`, interpolated linearly between the two
+/// nearest values, with `p` in `0.0..=1.0` and at least one value.
+///
+/// # Errors
+///
+/// [`CypherError::TypeMismatch`] for a value that is not a number.
+fn percentile_cont(mut values: Vec<Value>, p: f64) -> Result<Value, CypherError> {
+    let mut xs = numbers("percentile", &values)?;
+    xs.sort_by(f64::total_cmp);
+    let rank = p * float_from_len(xs.len() - 1);
+    let (lo, hi) = (rank_index(rank.floor()), rank_index(rank.ceil()));
+    if lo == hi {
+        // An exact rank returns that input as it is, an integer
+        // staying an integer, as Neo4j does.
+        values.sort_by(Value::order);
+        return Ok(values.swap_remove(lo));
+    }
+
+    Ok(Value::Float(
+        xs[lo] + (xs[hi] - xs[lo]) * (rank - float_from_len(lo)),
+    ))
 }
 
 /// Converts a whole, non-negative percentile rank to an index.

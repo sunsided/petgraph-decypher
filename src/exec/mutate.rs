@@ -4,7 +4,10 @@ use std::rc::Rc;
 
 use decypher::hir::ops::{MergeOp, RemoveItem, SetItem};
 use decypher::hir::pattern::LabelExpr;
-use decypher::hir::{ExprKind, GraphPattern, RelationshipDirection};
+use decypher::hir::{
+    BindingId, ExprId, ExprKind, GraphPattern, NodePattern, RelationshipDirection,
+    RelationshipPattern,
+};
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
 use super::{Executor, Result, Row, bound};
@@ -422,6 +425,75 @@ fn storable(properties: Properties) -> Result<Properties> {
         .collect()
 }
 
+/// Rejects a pattern that `CREATE` / `MERGE` cannot create, before
+/// anything is created.
+///
+/// Only plain labels are created: dropping `:A|B` or `:$(expr)` would
+/// silently create a node without them.
+///
+/// # Errors
+///
+/// Returns [`CypherError::Unsupported`] for a node with a label expression,
+/// and [`CypherError::InvalidQuery`] for a relationship that does not have
+/// exactly one type.
+fn check_creatable(pattern: &GraphPattern) -> Result<()> {
+    if pattern.nodes.iter().any(|n| n.label_expression.is_some()) {
+        return Err(CypherError::Unsupported(
+            "label expressions and dynamic labels in CREATE / MERGE".into(),
+        ));
+    }
+
+    for rel in &pattern.relationships {
+        if rel.types.len() != 1 {
+            return Err(CypherError::InvalidQuery(
+                "CREATE needs exactly one type for every relationship".into(),
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+/// Binds the named paths of a created pattern in `row`.
+///
+/// `nodes` and `rels` hold the elements of the pattern, in pattern order.
+/// All bindings of one path share one value.
+fn bind_created_paths(
+    pattern: &GraphPattern,
+    nodes: &[NodeIndex],
+    rels: &[EdgeIndex],
+    row: &mut Row,
+) {
+    for path in &pattern.paths {
+        let value = Rc::new(Value::Path(crate::value::Path {
+            nodes: path.nodes.iter().map(|&i| nodes[i]).collect(),
+            relationships: path.relationships.iter().map(|&i| rels[i]).collect(),
+        }));
+        for binding in path.binding.into_iter().chain(path.subpath_binding) {
+            row[binding.0] = Some(Rc::clone(&value));
+        }
+    }
+}
+
+/// The element that `SET` / `REMOVE` (`clause`) changes. `None` for
+/// `null`: Cypher skips the item then.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] when `value` is not a node, a
+/// relationship or `null`.
+fn element(value: Value, clause: &str) -> Result<Option<Element>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::Node(n) => Ok(Some(Element::Node(n))),
+        Value::Relationship(e) => Ok(Some(Element::Edge(e))),
+        other => Err(CypherError::TypeMismatch(format!(
+            "{clause} expects a node or relationship, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
 impl<'q, A: Access> Executor<'q, A> {
     /// `CREATE`: creates every unbound node and every relationship of the
     /// pattern, binding them in `row`. With `merge`, a `null` property value
@@ -432,98 +504,104 @@ impl<'q, A: Access> Executor<'q, A> {
         row: &mut Row,
         merge: bool,
     ) -> Result<()> {
-        // Reject what cannot be created before creating anything. Only plain
-        // labels are created: dropping `:A|B` or `:$(expr)` would silently
-        // create a node without them.
-        if pattern.nodes.iter().any(|n| n.label_expression.is_some()) {
-            return Err(CypherError::Unsupported(
-                "label expressions and dynamic labels in CREATE / MERGE".into(),
-            ));
-        }
-        for rel in &pattern.relationships {
-            if rel.types.len() != 1 {
-                return Err(CypherError::InvalidQuery(
-                    "CREATE needs exactly one type for every relationship".into(),
-                ));
-            }
-        }
+        check_creatable(pattern)?;
         let mut nodes = Vec::with_capacity(pattern.nodes.len());
         for node in &pattern.nodes {
-            let bound = node.binding.and_then(|b| row[b.0].as_deref().cloned());
-            let id = match bound {
-                // A bound node may come from a parameter, so it must exist
-                // and not be pending deletion.
-                Some(Value::Node(id)) if self.graph().node(id).is_some() && self.node_alive(id) => {
-                    id
-                }
-                Some(Value::Node(id)) => {
-                    return Err(CypherError::RuntimeError(format!(
-                        "cannot create a relationship to node {} that does not exist",
-                        id.index()
-                    )));
-                }
-                Some(other) => {
-                    return Err(CypherError::TypeMismatch(format!(
-                        "cannot create a relationship to a {}",
-                        other.type_name()
-                    )));
-                }
-                None => {
-                    let labels = node
-                        .labels
-                        .iter()
-                        .map(|l| self.q.labels[l.0].clone())
-                        .collect();
-                    let properties = self.created_properties(node.properties, row, merge)?;
-                    let variable = node.binding.map(|b| self.binding_name(b));
-                    let id = self.access.create_node(variable, labels, properties)?;
-                    if let Some(b) = node.binding {
-                        row[b.0] = Some(Rc::new(Value::Node(id)));
-                    }
-                    id
-                }
-            };
-            nodes.push(id);
+            nodes.push(self.create_node(node, row, merge)?);
         }
 
         let mut rels = Vec::with_capacity(pattern.relationships.len());
         for rel in &pattern.relationships {
-            let [rel_type] = rel.types.as_slice() else {
-                return Err(CypherError::InvalidQuery(
-                    "CREATE needs exactly one type for every relationship".into(),
-                ));
-            };
-            // `CREATE` requires a direction; an undirected `MERGE` creates
-            // its relationship left to right.
-            let (source, target) = match rel.direction {
-                RelationshipDirection::RightToLeft => (nodes[rel.right], nodes[rel.left]),
-                _ => (nodes[rel.left], nodes[rel.right]),
-            };
-            let properties = self.created_properties(rel.properties, row, merge)?;
-            let variable = rel.binding.map(|b| self.binding_name(b));
-            let id = self.access.create_edge(
-                variable,
-                source,
-                target,
-                self.q.rel_types[rel_type.0].clone(),
-                properties,
-            )?;
-            if let Some(b) = rel.binding {
-                row[b.0] = Some(Rc::new(Value::Relationship(id)));
-            }
-            rels.push(id);
+            rels.push(self.create_relationship(rel, &nodes, row, merge)?);
         }
 
-        for path in &pattern.paths {
-            let value = Rc::new(Value::Path(crate::value::Path {
-                nodes: path.nodes.iter().map(|&i| nodes[i]).collect(),
-                relationships: path.relationships.iter().map(|&i| rels[i]).collect(),
-            }));
-            for binding in path.binding.into_iter().chain(path.subpath_binding) {
-                row[binding.0] = Some(Rc::clone(&value));
+        bind_created_paths(pattern, &nodes, &rels, row);
+        Ok(())
+    }
+
+    /// The node for one node of a `CREATE` pattern: the bound node, or a new
+    /// node that is then bound in `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::RuntimeError`] when the bound node does not
+    /// exist or is deleted, [`CypherError::TypeMismatch`] when the variable
+    /// is bound to a value that is not a node, and any error of
+    /// [`Executor::created_properties`] or [`Access::create_node`].
+    fn create_node(&mut self, node: &NodePattern, row: &mut Row, merge: bool) -> Result<NodeIndex> {
+        let bound = node.binding.and_then(|b| row[b.0].as_deref().cloned());
+        match bound {
+            // A bound node may come from a parameter, so it must exist
+            // and not be pending deletion.
+            Some(Value::Node(id)) if self.graph().node(id).is_some() && self.node_alive(id) => {
+                Ok(id)
+            }
+            Some(Value::Node(id)) => Err(CypherError::RuntimeError(format!(
+                "cannot create a relationship to node {} that does not exist",
+                id.index()
+            ))),
+            Some(other) => Err(CypherError::TypeMismatch(format!(
+                "cannot create a relationship to a {}",
+                other.type_name()
+            ))),
+            None => {
+                let labels = node
+                    .labels
+                    .iter()
+                    .map(|l| self.q.labels[l.0].clone())
+                    .collect();
+                let properties = self.created_properties(node.properties, row, merge)?;
+                let variable = node.binding.map(|b| self.binding_name(b));
+                let id = self.access.create_node(variable, labels, properties)?;
+                if let Some(b) = node.binding {
+                    row[b.0] = Some(Rc::new(Value::Node(id)));
+                }
+
+                Ok(id)
             }
         }
-        Ok(())
+    }
+
+    /// Creates one relationship of a `CREATE` pattern between the pattern's
+    /// `nodes` and binds it in `row`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] when the relationship does not
+    /// have exactly one type, and any error of
+    /// [`Executor::created_properties`] or [`Access::create_edge`].
+    fn create_relationship(
+        &mut self,
+        rel: &RelationshipPattern,
+        nodes: &[NodeIndex],
+        row: &mut Row,
+        merge: bool,
+    ) -> Result<EdgeIndex> {
+        let [rel_type] = rel.types.as_slice() else {
+            return Err(CypherError::InvalidQuery(
+                "CREATE needs exactly one type for every relationship".into(),
+            ));
+        };
+        // `CREATE` requires a direction; an undirected `MERGE` creates
+        // its relationship left to right.
+        let (source, target) = match rel.direction {
+            RelationshipDirection::RightToLeft => (nodes[rel.right], nodes[rel.left]),
+            _ => (nodes[rel.left], nodes[rel.right]),
+        };
+        let properties = self.created_properties(rel.properties, row, merge)?;
+        let variable = rel.binding.map(|b| self.binding_name(b));
+        let id = self.access.create_edge(
+            variable,
+            source,
+            target,
+            self.q.rel_types[rel_type.0].clone(),
+            properties,
+        )?;
+        if let Some(b) = rel.binding {
+            row[b.0] = Some(Rc::new(Value::Relationship(id)));
+        }
+
+        Ok(id)
     }
 
     /// The properties of a new element: its evaluated property map without
@@ -629,25 +707,6 @@ impl<'q, A: Access> Executor<'q, A> {
         Ok(matches)
     }
 
-    /// The element that `SET` / `REMOVE` (`clause`) changes. `None` for
-    /// `null`: Cypher skips the item then.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CypherError::TypeMismatch`] when `value` is not a node, a
-    /// relationship or `null`.
-    fn element(&self, value: Value, clause: &str) -> Result<Option<Element>> {
-        match value {
-            Value::Null => Ok(None),
-            Value::Node(n) => Ok(Some(Element::Node(n))),
-            Value::Relationship(e) => Ok(Some(Element::Edge(e))),
-            other => Err(CypherError::TypeMismatch(format!(
-                "{clause} expects a node or relationship, got {}",
-                other.type_name()
-            ))),
-        }
-    }
-
     /// Sets one property after it checks that `value` can be stored.
     ///
     /// # Errors
@@ -690,80 +749,129 @@ impl<'q, A: Access> Executor<'q, A> {
     /// label. Returns any error of the [`Access`].
     pub(super) fn set_items(&mut self, items: &[SetItem], row: &Row) -> Result<()> {
         for item in items {
-            match item {
-                SetItem::SetProperty { target, value } => {
-                    let ExprKind::Property { base, key } =
-                        &self.q.hir.arenas.expressions.get(*target).kind
-                    else {
-                        return Err(CypherError::InvalidQuery(
-                            "SET needs a property as target".into(),
-                        ));
-                    };
-                    let base = self.eval(*base, row)?;
-                    let value = self.eval(*value, row)?;
-                    if let Some(element) = self.element(base, "SET")? {
-                        let key = self.key(*key);
-                        self.set_value(element, key, value)?;
-                    }
+            self.set_item(item, row)?;
+        }
+
+        Ok(())
+    }
+
+    /// Applies one `SET` item to the elements in `row`. See
+    /// [`Executor::set_items`].
+    fn set_item(&mut self, item: &SetItem, row: &Row) -> Result<()> {
+        match item {
+            SetItem::SetProperty { target, value } => {
+                let ExprKind::Property { base, key } =
+                    &self.q.hir.arenas.expressions.get(*target).kind
+                else {
+                    return Err(CypherError::InvalidQuery(
+                        "SET needs a property as target".into(),
+                    ));
+                };
+                let base = self.eval(*base, row)?;
+                let value = self.eval(*value, row)?;
+                if let Some(element) = element(base, "SET")? {
+                    let key = self.key(*key);
+                    self.set_value(element, key, value)?;
                 }
-                SetItem::SetDynamicProperty { entity, key, value } => {
-                    let base = self.eval(*entity, row)?;
-                    let key = self.dynamic_key(*key, row)?;
-                    let value = self.eval(*value, row)?;
-                    if let Some(element) = self.element(base, "SET")? {
-                        self.set_value(element, &key, value)?;
-                    }
+            }
+            SetItem::SetDynamicProperty { entity, key, value } => {
+                let base = self.eval(*entity, row)?;
+                let key = self.dynamic_key(*key, row)?;
+                let value = self.eval(*value, row)?;
+                if let Some(element) = element(base, "SET")? {
+                    self.set_value(element, &key, value)?;
                 }
-                SetItem::SetVariable { target, value }
-                | SetItem::ReplaceProperties {
-                    entity: target,
-                    value,
-                } => {
-                    let base = bound(row, *target);
-                    let map = self.eval(*value, row)?;
-                    let Some(element) = self.element(base, "SET")? else {
-                        continue;
-                    };
-                    let Some(map) = self.property_map(map)? else {
-                        continue;
-                    };
-                    // Validate the whole map before dropping the old properties.
-                    let map = storable(map)?;
-                    self.access.clear_properties(element)?;
-                    for (k, v) in map {
-                        self.set_value(element, &k, v)?;
-                    }
-                }
-                SetItem::MergeProperties { entity, value } => {
-                    let base = bound(row, *entity);
-                    let map = self.eval(*value, row)?;
-                    let Some(element) = self.element(base, "SET")? else {
-                        continue;
-                    };
-                    let Some(map) = self.property_map(map)? else {
-                        continue;
-                    };
-                    for (k, v) in map {
-                        self.set_value(element, &k, v)?;
-                    }
-                }
-                SetItem::SetLabels { node, labels } => match bound(row, *node) {
-                    Value::Null => {}
-                    Value::Node(n) => {
-                        for label in self.label_names(labels, row)? {
-                            self.access.set_label(n, &label, true)?;
-                        }
-                    }
-                    other => {
-                        return Err(CypherError::TypeMismatch(format!(
-                            "SET labels expects a node, got {}",
-                            other.type_name()
-                        )));
-                    }
-                },
+            }
+            SetItem::SetVariable { target, value }
+            | SetItem::ReplaceProperties {
+                entity: target,
+                value,
+            } => self.replace_properties(*target, *value, row)?,
+            SetItem::MergeProperties { entity, value } => {
+                self.merge_properties(*entity, *value, row)?;
+            }
+            SetItem::SetLabels { node, labels } => {
+                self.change_labels(*node, labels, row, true)?;
             }
         }
+
         Ok(())
+    }
+
+    /// `SET n = map`: replaces all properties of the element bound to
+    /// `target` with the map that `value` gives.
+    ///
+    /// A `null` element or map does nothing. The whole map is checked
+    /// before the old properties are dropped.
+    fn replace_properties(&mut self, target: BindingId, value: ExprId, row: &Row) -> Result<()> {
+        let base = bound(row, target);
+        let map = self.eval(value, row)?;
+        let Some(element) = element(base, "SET")? else {
+            return Ok(());
+        };
+        let Some(map) = self.property_map(map)? else {
+            return Ok(());
+        };
+        // Validate the whole map before dropping the old properties.
+        let map = storable(map)?;
+        self.access.clear_properties(element)?;
+        for (k, v) in map {
+            self.set_value(element, &k, v)?;
+        }
+
+        Ok(())
+    }
+
+    /// `SET n += map`: adds the map that `value` gives to the properties of
+    /// the element bound to `entity`.
+    ///
+    /// A `null` element or map does nothing.
+    fn merge_properties(&mut self, entity: BindingId, value: ExprId, row: &Row) -> Result<()> {
+        let base = bound(row, entity);
+        let map = self.eval(value, row)?;
+        let Some(element) = element(base, "SET")? else {
+            return Ok(());
+        };
+        let Some(map) = self.property_map(map)? else {
+            return Ok(());
+        };
+        for (k, v) in map {
+            self.set_value(element, &k, v)?;
+        }
+
+        Ok(())
+    }
+
+    /// `SET n:…` (`add`) or `REMOVE n:…`: adds or removes labels on the node
+    /// bound to `node`. A `null` node does nothing.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] when `node` is bound to a value
+    /// that is not a node, any error of [`Executor::label_names`], and any
+    /// error of [`Access::set_label`].
+    fn change_labels(
+        &mut self,
+        node: BindingId,
+        labels: &[LabelExpr],
+        row: &Row,
+        add: bool,
+    ) -> Result<()> {
+        match bound(row, node) {
+            Value::Null => Ok(()),
+            Value::Node(n) => {
+                for label in self.label_names(labels, row)? {
+                    self.access.set_label(n, &label, add)?;
+                }
+
+                Ok(())
+            }
+            other => Err(CypherError::TypeMismatch(format!(
+                "{} labels expects a node, got {}",
+                if add { "SET" } else { "REMOVE" },
+                other.type_name()
+            ))),
+        }
     }
 
     /// Applies the `REMOVE` items to the elements in `row`, in order. A
@@ -787,7 +895,7 @@ impl<'q, A: Access> Executor<'q, A> {
                         ));
                     };
                     let base = self.eval(*base, row)?;
-                    if let Some(element) = self.element(base, "REMOVE")? {
+                    if let Some(element) = element(base, "REMOVE")? {
                         let key = self.key(*key);
                         self.access.set_property(element, key, Value::Null)?;
                     }
@@ -795,24 +903,13 @@ impl<'q, A: Access> Executor<'q, A> {
                 RemoveItem::DynamicProperty { entity, key } => {
                     let base = self.eval(*entity, row)?;
                     let key = self.dynamic_key(*key, row)?;
-                    if let Some(element) = self.element(base, "REMOVE")? {
+                    if let Some(element) = element(base, "REMOVE")? {
                         self.access.set_property(element, &key, Value::Null)?;
                     }
                 }
-                RemoveItem::Labels { node, labels } => match bound(row, *node) {
-                    Value::Null => {}
-                    Value::Node(n) => {
-                        for label in self.label_names(labels, row)? {
-                            self.access.set_label(n, &label, false)?;
-                        }
-                    }
-                    other => {
-                        return Err(CypherError::TypeMismatch(format!(
-                            "REMOVE labels expects a node, got {}",
-                            other.type_name()
-                        )));
-                    }
-                },
+                RemoveItem::Labels { node, labels } => {
+                    self.change_labels(*node, labels, row, false)?;
+                }
             }
         }
         Ok(())

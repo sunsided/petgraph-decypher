@@ -59,14 +59,9 @@ fn main() {
     );
 }
 
-/// Builds the example graph of actors, roles, artifacts and movies from one `CREATE` script.
-///
-/// # Panics
-///
-/// Panics if the engine rejects the script.
-fn build_indiana_jones_graph() -> IndyGraph {
-    build_graph_from_cypher(
-        r#"
+/// The `CREATE` script for the example graph: actors, roles, artifacts and
+/// movies, and the relationships between them.
+const INDIANA_JONES_SCRIPT: &str = r#"
         // Actors (Person)
         CREATE (indy:Person {name: "Harrison Ford"})
         CREATE (marcus:Person {name: "Denholm Elliott"})
@@ -148,9 +143,15 @@ fn build_indiana_jones_graph() -> IndyGraph {
         CREATE (ark)-[:IN_MOVIE]->(raiders)
         CREATE (sankara)-[:IN_MOVIE]->(temple)
         CREATE (grail)-[:IN_MOVIE]->(crusade)
-        "#,
-    )
-    .expect("failed to build graph")
+        "#;
+
+/// Builds the example graph of actors, roles, artifacts and movies from one `CREATE` script.
+///
+/// # Panics
+///
+/// Panics if the engine rejects the script.
+fn build_indiana_jones_graph() -> IndyGraph {
+    build_graph_from_cypher(INDIANA_JONES_SCRIPT).expect("failed to build graph")
 }
 
 /// Runs `query` read-only on `graph` and prints the result as a table.
@@ -186,7 +187,7 @@ fn render(graph: &IndyGraph, value: &Value) -> String {
             graph[*n]
                 .labels
                 .iter()
-                .map(|l| format!(":{l}"))
+                .flat_map(|l| [":", l.as_str()])
                 .collect::<String>(),
             graph[*n]
                 .properties

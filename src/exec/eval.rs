@@ -3,11 +3,12 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+use decypher::hir::arena::{LabelId, PropertyKeyId};
 use decypher::hir::expr::{
-    BinaryOp, CaseExpr, CollectionQuantifier, ComparisonOperator, Literal, MapProjectionItem,
-    UnaryOp,
+    BinaryOp, CaseExpr, CollectionQuantifier, ComparisonOperator, ListComprehension, Literal,
+    MapProjectionItem, PatternComprehension, UnaryOp,
 };
-use decypher::hir::{ExprId, ExprKind};
+use decypher::hir::{BindingId, ExprId, ExprKind, GraphPattern, LabelExpr};
 
 use super::functions::{self, Function, Scalar};
 use super::{Access, Executor, Result, Row, bound};
@@ -197,17 +198,17 @@ fn concat_part(v: &Value) -> Result<String> {
     }
 }
 
-/// Applies `f` to two numbers as floats. `op` names the operator in the
+/// Applies `apply` to two numbers as floats. `op` names the operator in the
 /// error message.
 ///
 /// # Errors
 ///
 /// Returns [`CypherError::TypeMismatch`] when an operand is not a number.
-fn float_op(a: &Value, b: &Value, op: &str, f: impl Fn(f64, f64) -> f64) -> Result<Value> {
-    match (a.as_f64(), b.as_f64()) {
-        (Some(x), Some(y)) => Ok(Value::Float(f(x, y))),
-        (None, _) => Err(type_error(op, a)),
-        _ => Err(type_error(op, b)),
+fn float_op(lhs: &Value, rhs: &Value, op: &str, apply: impl Fn(f64, f64) -> f64) -> Result<Value> {
+    match (lhs.as_f64(), rhs.as_f64()) {
+        (Some(left), Some(right)) => Ok(Value::Float(apply(left, right))),
+        (None, _) => Err(type_error(op, lhs)),
+        _ => Err(type_error(op, rhs)),
     }
 }
 
@@ -215,6 +216,106 @@ fn float_op(a: &Value, b: &Value, op: &str, f: impl Fn(f64, f64) -> f64) -> Resu
 fn list_index(len: usize, i: i64) -> Option<usize> {
     let from_start = if i < 0 { int_from_len(len) + i } else { i };
     usize::try_from(from_start).ok().filter(|&i| i < len)
+}
+
+/// The value of a literal.
+fn literal(lit: &Literal) -> Value {
+    match lit {
+        Literal::Null => Value::Null,
+        Literal::Boolean(b) => Value::Boolean(*b),
+        Literal::Integer(i) => Value::Integer(*i),
+        Literal::Float(f) => Value::Float(*f),
+        Literal::String(s) => Value::String(s.clone()),
+    }
+}
+
+/// The [`CypherError::Unsupported`] for an expression that this crate does
+/// not run.
+///
+/// Only call this for the kinds that [`Executor::eval`] rejects. Other kinds
+/// get a generic message.
+fn unsupported(expr: &ExprKind) -> CypherError {
+    CypherError::Unsupported(
+        match expr {
+            // shortcut: allReduce is rejected rather than evaluated; implement
+            // it with quantified path patterns, where it is used.
+            ExprKind::Reduce { .. } => "allReduce",
+            ExprKind::ExistsSubquery(_)
+            | ExprKind::CountSubquery(_)
+            | ExprKind::CollectSubquery(_) => "EXISTS / COUNT / COLLECT subqueries",
+            ExprKind::IsNormalized { .. } => "IS NORMALIZED",
+            ExprKind::IsTyped { .. } => "type predicates",
+            ExprKind::MapComprehension { .. } => "map comprehensions",
+            ExprKind::Chronological { .. } => "chronological comparisons (IS BEFORE, IS AFTER, …)",
+            ExprKind::InterpolatedString { .. } => "interpolated strings",
+            _ => "this expression",
+        }
+        .into(),
+    )
+}
+
+/// The result of `all`, `any`, `none` or `single` from the counts of
+/// `true`, `null` and `false` predicate results.
+fn quantify(
+    quantifier: CollectionQuantifier,
+    trues: usize,
+    nulls: usize,
+    falses: usize,
+) -> Option<bool> {
+    match quantifier {
+        CollectionQuantifier::All if falses > 0 => Some(false),
+        CollectionQuantifier::None if trues > 0 => Some(false),
+        CollectionQuantifier::All | CollectionQuantifier::None => (nulls == 0).then_some(true),
+        CollectionQuantifier::Any if trues > 0 => Some(true),
+        CollectionQuantifier::Any => (nulls == 0).then_some(false),
+        CollectionQuantifier::Single if trues > 1 => Some(false),
+        CollectionQuantifier::Single if nulls > 0 => None,
+        CollectionQuantifier::Single => Some(trues == 1),
+    }
+}
+
+/// `AND`, `OR` and `XOR` in three-valued logic. `None` is `null`.
+fn logic(op: BinaryOp, a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (op, a, b) {
+        (BinaryOp::And, Some(false), _)
+        | (BinaryOp::And, _, Some(false))
+        | (BinaryOp::Or, Some(false), Some(false)) => Some(false),
+        (BinaryOp::And, Some(true), Some(true))
+        | (BinaryOp::Or, Some(true), _)
+        | (BinaryOp::Or, _, Some(true)) => Some(true),
+        (BinaryOp::Xor, Some(x), Some(y)) => Some(x != y),
+        _ => None,
+    }
+}
+
+/// `needle IN list`.
+///
+/// A `null` list gives `null`. Without a match, a `null` comparison with
+/// an item gives `null`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] when `list` is not a list.
+fn contains(needle: &Value, list: Value) -> Result<Value> {
+    let items = match list {
+        Value::Null => return Ok(Value::Null),
+        Value::List(items) => items,
+        other => return Err(type_error("IN", &other)),
+    };
+    let mut unknown = false;
+    for item in &items {
+        match needle.cypher_eq(item) {
+            Some(true) => return Ok(Value::Boolean(true)),
+            None => unknown = true,
+            Some(false) => {}
+        }
+    }
+
+    Ok(if unknown {
+        Value::Null
+    } else {
+        Value::Boolean(false)
+    })
 }
 
 impl<A: Access> Executor<'_, A> {
@@ -235,50 +336,19 @@ impl<A: Access> Executor<'_, A> {
         let q = self.q;
         let expr = &q.hir.arenas.expressions.get(id).kind;
         match expr {
-            ExprKind::Literal(lit) => Ok(match lit {
-                Literal::Null => Value::Null,
-                Literal::Boolean(b) => Value::Boolean(*b),
-                Literal::Integer(i) => Value::Integer(*i),
-                Literal::Float(f) => Value::Float(*f),
-                Literal::String(s) => Value::String(s.clone()),
-            }),
+            ExprKind::Literal(lit) => Ok(literal(lit)),
             ExprKind::Binding(b) => Ok(bound(row, *b)),
             ExprKind::Parameter(p) => Ok(self.param(*p).clone()),
             ExprKind::Property { base, key } => {
                 let base = self.eval(*base, row)?;
                 self.property(&base, &q.keys[key.0])
             }
-            ExprKind::List(items) => Ok(Value::List(
-                items
-                    .iter()
-                    .map(|&e| self.eval(e, row))
-                    .collect::<Result<_>>()?,
-            )),
-            ExprKind::Map(entries) => Ok(Value::Map(
-                entries
-                    .iter()
-                    .map(|(k, e)| Ok((q.keys[k.0].clone(), self.eval(*e, row)?)))
-                    .collect::<Result<_>>()?,
-            )),
-            ExprKind::Unary { op, expr } => {
-                let v = self.eval(*expr, row)?;
-                match (op, v) {
-                    (_, Value::Null) => Ok(Value::Null),
-                    (UnaryOp::Not, v) => Ok(from_truth(truth(&v, "NOT")?.map(|b| !b))),
-                    (UnaryOp::Plus, v @ (Value::Integer(_) | Value::Float(_))) => Ok(v),
-                    (UnaryOp::Negate, Value::Integer(i)) => {
-                        i.checked_neg().map(Value::Integer).ok_or_else(overflow)
-                    }
-                    (UnaryOp::Negate, Value::Float(f)) => Ok(Value::Float(-f)),
-                    (_, v) => Err(type_error("unary operator", &v)),
-                }
-            }
+            ExprKind::List(items) => self.eval_list(items, row),
+            ExprKind::Map(entries) => self.eval_map(entries, row),
+            ExprKind::Unary { op, expr } => self.unary(*op, *expr, row),
             ExprKind::Binary { op, left, right } => self.binary(*op, *left, *right, row),
             ExprKind::Comparison { left, operators } => self.comparison(*left, operators, row),
-            ExprKind::In { lhs, rhs } => {
-                let needle = self.eval(*lhs, row)?;
-                self.contains(&needle, self.eval(*rhs, row)?)
-            }
+            ExprKind::In { lhs, rhs } => self.in_list(*lhs, *rhs, row),
             ExprKind::IsNull { operand, negated } => {
                 let null = self.eval(*operand, row)?.is_null();
                 Ok(Value::Boolean(null != *negated))
@@ -290,83 +360,15 @@ impl<A: Access> Executor<'_, A> {
                 "count(*) outside of an aggregation".into(),
             )),
             ExprKind::Case(case) => self.case(case, row),
-            ExprKind::ListComprehension(lc) => {
-                let items = match self.eval(lc.collection, row)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    other => return Err(type_error("list comprehension", &other)),
-                };
-                let mut inner = row.clone();
-                let mut out = Vec::with_capacity(items.len());
-                for item in items {
-                    inner[lc.variable.0] = Some(Rc::new(item));
-                    if let Some(filter) = lc.filter
-                        && !self.is_true(filter, &inner)?
-                    {
-                        continue;
-                    }
-                    out.push(match lc.map {
-                        Some(map) => self.eval(map, &inner)?,
-                        None => bound(&inner, lc.variable),
-                    });
-                }
-                Ok(Value::List(out))
-            }
-            ExprKind::PatternComprehension(pc) => {
-                let matches = self.match_path(&pc.pattern, pc.variable, row)?;
-                let mut out = Vec::with_capacity(matches.len());
-                for m in matches {
-                    if let Some(filter) = pc.filter
-                        && !self.is_true(filter, &m)?
-                    {
-                        continue;
-                    }
-                    out.push(self.eval(pc.map, &m)?);
-                }
-                Ok(Value::List(out))
-            }
-            ExprKind::PatternExpr(pattern) => Ok(Value::Boolean(
-                !self.match_pattern(pattern, row, &[], Some(1))?.is_empty(),
-            )),
+            ExprKind::ListComprehension(lc) => self.list_comprehension(lc, row),
+            ExprKind::PatternComprehension(pc) => self.pattern_comprehension(pc, row),
+            ExprKind::PatternExpr(pattern) => self.pattern_exists(pattern, row),
             ExprKind::CollectionFilter {
                 quantifier,
                 variable,
                 collection,
                 predicate,
-            } => {
-                let items = match self.eval(*collection, row)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    other => return Err(type_error("list predicate", &other)),
-                };
-                let mut inner = row.clone();
-                let (mut trues, mut nulls) = (0usize, 0usize);
-                let total = items.len();
-                for item in items {
-                    inner[variable.0] = Some(Rc::new(item));
-                    let t = match predicate {
-                        Some(p) => truth(&self.eval(*p, &inner)?, "list predicate")?,
-                        None => Some(true),
-                    };
-                    match t {
-                        Some(true) => trues += 1,
-                        None => nulls += 1,
-                        Some(false) => {}
-                    }
-                }
-                let falses = total - trues - nulls;
-                Ok(from_truth(match quantifier {
-                    CollectionQuantifier::All if falses > 0 => Some(false),
-                    CollectionQuantifier::All => (nulls == 0).then_some(true),
-                    CollectionQuantifier::Any if trues > 0 => Some(true),
-                    CollectionQuantifier::Any => (nulls == 0).then_some(false),
-                    CollectionQuantifier::None if trues > 0 => Some(false),
-                    CollectionQuantifier::None => (nulls == 0).then_some(true),
-                    CollectionQuantifier::Single if trues > 1 => Some(false),
-                    CollectionQuantifier::Single if nulls > 0 => None,
-                    CollectionQuantifier::Single => Some(trues == 1),
-                }))
-            }
+            } => self.collection_filter(*quantifier, *variable, *collection, *predicate, row),
             ExprKind::Reduce {
                 accumulator,
                 init,
@@ -374,148 +376,353 @@ impl<A: Access> Executor<'_, A> {
                 list,
                 expression,
                 predicate: None,
-            } => {
-                let items = match self.eval(*list, row)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    other => return Err(type_error("reduce", &other)),
-                };
-                let mut inner = row.clone();
-                inner[accumulator.0] = Some(Rc::new(self.eval(*init, row)?));
-                for item in items {
-                    inner[variable.0] = Some(Rc::new(item));
-                    let next = self.eval(*expression, &inner)?;
-                    inner[accumulator.0] = Some(Rc::new(next));
-                }
-                Ok(bound(&inner, *accumulator))
-            }
-            // shortcut: allReduce is rejected rather than evaluated; implement
-            // it with quantified path patterns, where it is used.
-            ExprKind::Reduce { .. } => Err(CypherError::Unsupported("allReduce".into())),
-            ExprKind::NodeLabels { base, labels } => match self.eval(*base, row)? {
-                Value::Null => Ok(Value::Null),
-                Value::Node(n) => {
-                    let node = self.graph().node(n);
-                    Ok(Value::Boolean(node.is_some_and(|w| {
-                        labels.iter().all(|l| w.has_label(&q.labels[l.0]))
-                    })))
-                }
-                other => Err(type_error("label predicate", &other)),
-            },
-            ExprKind::LabelCheck { base, expression } => match self.eval(*base, row)? {
-                Value::Null => Ok(Value::Null),
-                Value::Node(n) => {
-                    let Some(w) = self.graph().node(n) else {
-                        return Ok(Value::Boolean(false));
-                    };
-                    let any = w.labels().next().is_some();
-                    Ok(Value::Boolean(self.label_expr_matches(
-                        expression,
-                        &|l| w.has_label(l),
-                        any,
-                        false,
-                        row,
-                    )?))
-                }
-                Value::Relationship(e) => {
-                    let Some(w) = self.graph().edge(e) else {
-                        return Ok(Value::Boolean(false));
-                    };
-                    let ty = w.rel_type();
-                    Ok(Value::Boolean(self.label_expr_matches(
-                        expression,
-                        &|t| t == ty,
-                        true,
-                        true,
-                        row,
-                    )?))
-                }
-                other => Err(type_error("label predicate", &other)),
-            },
-            ExprKind::ListIndex { list, index } => {
-                let container = self.eval(*list, row)?;
-                let index = self.eval(*index, row)?;
-                match (container, index) {
-                    (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
-                    (Value::List(items), Value::Integer(i)) => Ok(list_index(items.len(), i)
-                        .map(|i| items[i].clone())
-                        .unwrap_or_default()),
-                    (Value::List(_), other) => Err(type_error("list index", &other)),
-                    (
-                        base @ (Value::Map(_) | Value::Node(_) | Value::Relationship(_)),
-                        Value::String(k),
-                    ) => self.property(&base, &k),
-                    (base, _) => Err(type_error("index access", &base)),
-                }
-            }
-            ExprKind::ListSlice { list, start, end } => {
-                let items = match self.eval(*list, row)? {
-                    Value::Null => return Ok(Value::Null),
-                    Value::List(items) => items,
-                    other => return Err(type_error("list slice", &other)),
-                };
-                let len = int_from_len(items.len());
-                let bound = |e: &Option<ExprId>, default: i64| -> Result<Option<i64>> {
-                    match e {
-                        None => Ok(Some(default)),
-                        Some(e) => match self.eval(*e, row)? {
-                            Value::Null => Ok(None),
-                            Value::Integer(i) => {
-                                Ok(Some(if i < 0 { (len + i).max(0) } else { i.min(len) }))
-                            }
-                            other => Err(type_error("list slice", &other)),
-                        },
-                    }
-                };
-                let (Some(from), Some(to)) = (bound(start, 0)?, bound(end, len)?) else {
-                    return Ok(Value::Null);
-                };
-                Ok(Value::List(if from < to {
-                    let index = |i: i64| usize::try_from(i).expect("bound is clamped to 0..=len");
-                    items[index(from)..index(to)].to_vec()
-                } else {
-                    Vec::new()
-                }))
-            }
-            ExprKind::MapProjection { base, items } => {
-                let base = bound(row, *base);
-                if base.is_null() {
-                    return Ok(Value::Null);
-                }
-                let mut map = Properties::new();
-                for item in items {
-                    match item {
-                        MapProjectionItem::AllProperties => {
-                            map.extend(self.element_properties(&base).unwrap_or_default());
-                        }
-                        MapProjectionItem::PropertyLookup { key } => {
-                            let k = &q.keys[key.0];
-                            map.insert(k.clone(), self.property(&base, k)?);
-                        }
-                        MapProjectionItem::Literal { key, value } => {
-                            map.insert(q.keys[key.0].clone(), self.eval(*value, row)?);
-                        }
-                    }
-                }
-                Ok(Value::Map(map))
-            }
-            ExprKind::ExistsSubquery(_)
+            } => self.reduce(*accumulator, *init, *variable, *list, *expression, row),
+            ExprKind::NodeLabels { base, labels } => self.node_labels(*base, labels, row),
+            ExprKind::LabelCheck { base, expression } => self.label_check(*base, expression, row),
+            ExprKind::ListIndex { list, index } => self.index_access(*list, *index, row),
+            ExprKind::ListSlice { list, start, end } => self.list_slice(*list, *start, *end, row),
+            ExprKind::MapProjection { base, items } => self.map_projection(*base, items, row),
+            ExprKind::Reduce { .. }
+            | ExprKind::ExistsSubquery(_)
             | ExprKind::CountSubquery(_)
-            | ExprKind::CollectSubquery(_) => Err(CypherError::Unsupported(
-                "EXISTS / COUNT / COLLECT subqueries".into(),
-            )),
-            ExprKind::IsNormalized { .. } => Err(CypherError::Unsupported("IS NORMALIZED".into())),
-            ExprKind::IsTyped { .. } => Err(CypherError::Unsupported("type predicates".into())),
-            ExprKind::MapComprehension { .. } => {
-                Err(CypherError::Unsupported("map comprehensions".into()))
+            | ExprKind::CollectSubquery(_)
+            | ExprKind::IsNormalized { .. }
+            | ExprKind::IsTyped { .. }
+            | ExprKind::MapComprehension { .. }
+            | ExprKind::Chronological { .. }
+            | ExprKind::InterpolatedString { .. } => Err(unsupported(expr)),
+        }
+    }
+
+    /// `needle IN list`: evaluates `needle`, then `list`, then
+    /// [`contains`].
+    fn in_list(&self, needle: ExprId, list: ExprId, row: &Row) -> Result<Value> {
+        let needle = self.eval(needle, row)?;
+        contains(&needle, self.eval(list, row)?)
+    }
+
+    /// A pattern used as a predicate: `true` when it has at least one
+    /// match. The search stops after the first match.
+    fn pattern_exists(&self, pattern: &GraphPattern, row: &Row) -> Result<Value> {
+        Ok(Value::Boolean(
+            !self.match_pattern(pattern, row, &[], Some(1))?.is_empty(),
+        ))
+    }
+
+    /// Evaluates the `items` of a list literal from left to right.
+    fn eval_list(&self, items: &[ExprId], row: &Row) -> Result<Value> {
+        Ok(Value::List(
+            items
+                .iter()
+                .map(|&e| self.eval(e, row))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
+    /// Evaluates the `entries` of a map literal in source order.
+    fn eval_map(&self, entries: &[(PropertyKeyId, ExprId)], row: &Row) -> Result<Value> {
+        let q = self.q;
+        Ok(Value::Map(
+            entries
+                .iter()
+                .map(|(k, e)| Ok((q.keys[k.0].clone(), self.eval(*e, row)?)))
+                .collect::<Result<_>>()?,
+        ))
+    }
+
+    /// Evaluates a unary operator: `NOT`, unary `+` or unary `-`.
+    ///
+    /// A `null` operand gives `null`.
+    fn unary(&self, op: UnaryOp, operand: ExprId, row: &Row) -> Result<Value> {
+        let v = self.eval(operand, row)?;
+        match (op, v) {
+            (_, Value::Null) => Ok(Value::Null),
+            (UnaryOp::Not, v) => Ok(from_truth(truth(&v, "NOT")?.map(|b| !b))),
+            (UnaryOp::Plus, v @ (Value::Integer(_) | Value::Float(_))) => Ok(v),
+            (UnaryOp::Negate, Value::Integer(i)) => {
+                i.checked_neg().map(Value::Integer).ok_or_else(overflow)
             }
-            ExprKind::Chronological { .. } => Err(CypherError::Unsupported(
-                "chronological comparisons (IS BEFORE, IS AFTER, …)".into(),
-            )),
-            ExprKind::InterpolatedString { .. } => {
-                Err(CypherError::Unsupported("interpolated strings".into()))
+            (UnaryOp::Negate, Value::Float(f)) => Ok(Value::Float(-f)),
+            (_, v) => Err(type_error("unary operator", &v)),
+        }
+    }
+
+    /// `[variable IN collection WHERE filter | map]`.
+    ///
+    /// A `null` collection gives `null`. The variable binds in a copy of
+    /// `row`. Without a `map`, the result keeps the items that pass the
+    /// filter.
+    fn list_comprehension(&self, lc: &ListComprehension, row: &Row) -> Result<Value> {
+        let items = match self.eval(lc.collection, row)? {
+            Value::Null => return Ok(Value::Null),
+            Value::List(items) => items,
+            other => return Err(type_error("list comprehension", &other)),
+        };
+        let mut inner = row.clone();
+        let mut out = Vec::with_capacity(items.len());
+        for item in items {
+            inner[lc.variable.0] = Some(Rc::new(item));
+            if let Some(filter) = lc.filter
+                && !self.is_true(filter, &inner)?
+            {
+                continue;
+            }
+
+            out.push(match lc.map {
+                Some(map) => self.eval(map, &inner)?,
+                None => bound(&inner, lc.variable),
+            });
+        }
+
+        Ok(Value::List(out))
+    }
+
+    /// `[pattern WHERE filter | map]`: the `map` of every match of the
+    /// pattern that passes the filter.
+    fn pattern_comprehension(&self, pc: &PatternComprehension, row: &Row) -> Result<Value> {
+        let matches = self.match_path(&pc.pattern, pc.variable, row)?;
+        let mut out = Vec::with_capacity(matches.len());
+        for m in matches {
+            if let Some(filter) = pc.filter
+                && !self.is_true(filter, &m)?
+            {
+                continue;
+            }
+
+            out.push(self.eval(pc.map, &m)?);
+        }
+
+        Ok(Value::List(out))
+    }
+
+    /// `all`, `any`, `none` and `single` over a list.
+    ///
+    /// A `null` collection gives `null`. The predicate is evaluated for
+    /// every item, with `variable` bound in a copy of `row`. Without a
+    /// predicate, every item counts as `true`.
+    fn collection_filter(
+        &self,
+        quantifier: CollectionQuantifier,
+        variable: BindingId,
+        collection: ExprId,
+        predicate: Option<ExprId>,
+        row: &Row,
+    ) -> Result<Value> {
+        let items = match self.eval(collection, row)? {
+            Value::Null => return Ok(Value::Null),
+            Value::List(items) => items,
+            other => return Err(type_error("list predicate", &other)),
+        };
+        let mut inner = row.clone();
+        let (mut trues, mut nulls) = (0usize, 0usize);
+        let total = items.len();
+        for item in items {
+            inner[variable.0] = Some(Rc::new(item));
+            let t = match predicate {
+                Some(p) => truth(&self.eval(p, &inner)?, "list predicate")?,
+                None => Some(true),
+            };
+            match t {
+                Some(true) => trues += 1,
+                None => nulls += 1,
+                Some(false) => {}
             }
         }
+
+        let falses = total - trues - nulls;
+        Ok(from_truth(quantify(quantifier, trues, nulls, falses)))
+    }
+
+    /// `reduce(accumulator = init, variable IN list | expression)`.
+    ///
+    /// A `null` list gives `null`. The accumulator and the variable bind in
+    /// a copy of `row`; `init` is evaluated on `row` itself.
+    fn reduce(
+        &self,
+        accumulator: BindingId,
+        init: ExprId,
+        variable: BindingId,
+        list: ExprId,
+        expression: ExprId,
+        row: &Row,
+    ) -> Result<Value> {
+        let items = match self.eval(list, row)? {
+            Value::Null => return Ok(Value::Null),
+            Value::List(items) => items,
+            other => return Err(type_error("reduce", &other)),
+        };
+        let mut inner = row.clone();
+        inner[accumulator.0] = Some(Rc::new(self.eval(init, row)?));
+        for item in items {
+            inner[variable.0] = Some(Rc::new(item));
+            let next = self.eval(expression, &inner)?;
+            inner[accumulator.0] = Some(Rc::new(next));
+        }
+
+        Ok(bound(&inner, accumulator))
+    }
+
+    /// `n:A:B`: whether the node `base` has all `labels`.
+    ///
+    /// A `null` base gives `null`. A node that is not in the graph has no
+    /// labels.
+    fn node_labels(&self, base: ExprId, labels: &[LabelId], row: &Row) -> Result<Value> {
+        let q = self.q;
+        match self.eval(base, row)? {
+            Value::Null => Ok(Value::Null),
+            Value::Node(n) => {
+                let node = self.graph().node(n);
+                Ok(Value::Boolean(node.is_some_and(|w| {
+                    labels.iter().all(|l| w.has_label(&q.labels[l.0]))
+                })))
+            }
+            other => Err(type_error("label predicate", &other)),
+        }
+    }
+
+    /// `x:(A|B)`: a label expression on a node or a relationship type
+    /// expression on a relationship.
+    ///
+    /// A `null` base gives `null`. An element that is not in the graph
+    /// gives `false`.
+    fn label_check(&self, base: ExprId, expression: &LabelExpr, row: &Row) -> Result<Value> {
+        match self.eval(base, row)? {
+            Value::Null => Ok(Value::Null),
+            Value::Node(n) => {
+                let Some(w) = self.graph().node(n) else {
+                    return Ok(Value::Boolean(false));
+                };
+                let any = w.labels().next().is_some();
+                Ok(Value::Boolean(self.label_expr_matches(
+                    expression,
+                    &|l| w.has_label(l),
+                    any,
+                    false,
+                    row,
+                )?))
+            }
+            Value::Relationship(e) => {
+                let Some(w) = self.graph().edge(e) else {
+                    return Ok(Value::Boolean(false));
+                };
+                let ty = w.rel_type();
+                Ok(Value::Boolean(self.label_expr_matches(
+                    expression,
+                    &|t| t == ty,
+                    true,
+                    true,
+                    row,
+                )?))
+            }
+            other => Err(type_error("label predicate", &other)),
+        }
+    }
+
+    /// `list[index]` on a list, or `base[key]` on a map, node or
+    /// relationship.
+    ///
+    /// A `null` operand gives `null`. An index out of range gives `null`.
+    fn index_access(&self, list: ExprId, index: ExprId, row: &Row) -> Result<Value> {
+        let container = self.eval(list, row)?;
+        let index = self.eval(index, row)?;
+        match (container, index) {
+            (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+            (Value::List(items), Value::Integer(i)) => Ok(list_index(items.len(), i)
+                .map(|i| items[i].clone())
+                .unwrap_or_default()),
+            (Value::List(_), other) => Err(type_error("list index", &other)),
+            (
+                base @ (Value::Map(_) | Value::Node(_) | Value::Relationship(_)),
+                Value::String(k),
+            ) => self.property(&base, &k),
+            (base, _) => Err(type_error("index access", &base)),
+        }
+    }
+
+    /// `list[start..end]`.
+    ///
+    /// A `null` list or a `null` bound gives `null`. Negative bounds count
+    /// from the end. Bounds are clamped to the list.
+    fn list_slice(
+        &self,
+        list: ExprId,
+        start: Option<ExprId>,
+        end: Option<ExprId>,
+        row: &Row,
+    ) -> Result<Value> {
+        let items = match self.eval(list, row)? {
+            Value::Null => return Ok(Value::Null),
+            Value::List(items) => items,
+            other => return Err(type_error("list slice", &other)),
+        };
+        let len = int_from_len(items.len());
+        let from = self.slice_bound(start, 0, len, row)?;
+        let to = self.slice_bound(end, len, len, row)?;
+        let (Some(from), Some(to)) = (from, to) else {
+            return Ok(Value::Null);
+        };
+
+        Ok(Value::List(if from < to {
+            let index = |i: i64| usize::try_from(i).expect("bound is clamped to 0..=len");
+            items[index(from)..index(to)].to_vec()
+        } else {
+            Vec::new()
+        }))
+    }
+
+    /// One bound of a list slice, clamped to `0..=len`.
+    ///
+    /// A missing bound gives `default`. A `null` bound gives `None`.
+    fn slice_bound(
+        &self,
+        bound: Option<ExprId>,
+        default: i64,
+        len: i64,
+        row: &Row,
+    ) -> Result<Option<i64>> {
+        let Some(bound) = bound else {
+            return Ok(Some(default));
+        };
+        match self.eval(bound, row)? {
+            Value::Null => Ok(None),
+            Value::Integer(i) => Ok(Some(if i < 0 { (len + i).max(0) } else { i.min(len) })),
+            other => Err(type_error("list slice", &other)),
+        }
+    }
+
+    /// `base { .key, .*, key: value }`: a map built from the bound
+    /// element or map `base`.
+    ///
+    /// A `null` base gives `null`.
+    fn map_projection(
+        &self,
+        base: BindingId,
+        items: &[MapProjectionItem],
+        row: &Row,
+    ) -> Result<Value> {
+        let q = self.q;
+        let base = bound(row, base);
+        if base.is_null() {
+            return Ok(Value::Null);
+        }
+
+        let mut map = Properties::new();
+        for item in items {
+            match item {
+                MapProjectionItem::AllProperties => {
+                    map.extend(self.element_properties(&base).unwrap_or_default());
+                }
+                MapProjectionItem::PropertyLookup { key } => {
+                    let k = &q.keys[key.0];
+                    map.insert(k.clone(), self.property(&base, k)?);
+                }
+                MapProjectionItem::Literal { key, value } => {
+                    map.insert(q.keys[key.0].clone(), self.eval(*value, row)?);
+                }
+            }
+        }
+
+        Ok(Value::Map(map))
     }
 
     /// A comparison chain `a < b < c`: `a < b AND b < c`, each operand
@@ -557,21 +764,9 @@ impl<A: Access> Executor<'_, A> {
                 }
 
                 let b = truth(&self.eval(right, row)?, "boolean operator")?;
-                Ok(from_truth(match (op, a, b) {
-                    (BinaryOp::And, Some(false), _) | (BinaryOp::And, _, Some(false)) => {
-                        Some(false)
-                    }
-                    (BinaryOp::And, Some(true), Some(true)) => Some(true),
-                    (BinaryOp::Or, Some(true), _) | (BinaryOp::Or, _, Some(true)) => Some(true),
-                    (BinaryOp::Or, Some(false), Some(false)) => Some(false),
-                    (BinaryOp::Xor, Some(x), Some(y)) => Some(x != y),
-                    _ => None,
-                }))
+                Ok(from_truth(logic(op, a, b)))
             }
-            BinaryOp::In => {
-                let needle = self.eval(left, row)?;
-                self.contains(&needle, self.eval(right, row)?)
-            }
+            BinaryOp::In => self.in_list(left, right, row),
             BinaryOp::Is | BinaryOp::IsNot => {
                 Err(CypherError::Unsupported(format!("operator {op:?}")))
             }
@@ -584,28 +779,6 @@ impl<A: Access> Executor<'_, A> {
                 }
             }
         }
-    }
-
-    /// `needle IN list`.
-    fn contains(&self, needle: &Value, list: Value) -> Result<Value> {
-        let items = match list {
-            Value::Null => return Ok(Value::Null),
-            Value::List(items) => items,
-            other => return Err(type_error("IN", &other)),
-        };
-        let mut unknown = false;
-        for item in &items {
-            match needle.cypher_eq(item) {
-                Some(true) => return Ok(Value::Boolean(true)),
-                None => unknown = true,
-                Some(false) => {}
-            }
-        }
-        Ok(if unknown {
-            Value::Null
-        } else {
-            Value::Boolean(false)
-        })
     }
 
     /// `CASE`: the `THEN` of the first `WHEN` that holds, else the `ELSE`,

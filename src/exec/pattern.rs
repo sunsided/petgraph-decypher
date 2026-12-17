@@ -36,6 +36,29 @@ enum PropertyMap {
     Deferred(ExprId),
 }
 
+/// What the variable of a pattern node holds before the search binds it.
+#[derive(Clone, Copy)]
+enum BoundNode {
+    /// The pattern node has no variable, or its variable is unbound: any
+    /// node can match.
+    Unbound,
+    /// The variable holds this node: only this node can match.
+    Node(NodeIndex),
+    /// The variable holds a value that is not a node: no node can match.
+    Other,
+}
+
+impl BoundNode {
+    /// Whether graph node `n` agrees with the binding.
+    fn admits(self, n: NodeIndex) -> bool {
+        match self {
+            Self::Unbound => true,
+            Self::Node(bound) => bound == n,
+            Self::Other => false,
+        }
+    }
+}
+
 /// A variable-length relationship to match, seen from the pattern node that
 /// the search starts at.
 #[derive(Clone, Copy)]
@@ -373,9 +396,9 @@ impl<A: Access> Search<'_, '_, A> {
             });
         if let Some(ni) = next_node {
             let candidates: Vec<NodeIndex> = match self.bound_node(ni, row) {
-                Some(Some(n)) => vec![n],
-                Some(None) => return Ok(()),
-                None => self
+                BoundNode::Node(n) => vec![n],
+                BoundNode::Other => return Ok(()),
+                BoundNode::Unbound => self
                     .ex
                     .graph()
                     .node_ids()
@@ -397,13 +420,15 @@ impl<A: Access> Search<'_, '_, A> {
         self.finish(row)
     }
 
-    /// The node a pattern node's variable is already bound to: `None` when
-    /// unbound, `Some(None)` when bound to something that is not a node.
-    fn bound_node(&self, ni: usize, row: &Row) -> Option<Option<NodeIndex>> {
-        let b = self.pattern.nodes[ni].binding?;
-        match row[b.0].as_deref()? {
-            Value::Node(n) => Some(Some(*n)),
-            _ => Some(None),
+    /// What the variable of pattern node `ni` is already bound to in `row`.
+    fn bound_node(&self, ni: usize, row: &Row) -> BoundNode {
+        let Some(b) = self.pattern.nodes[ni].binding else {
+            return BoundNode::Unbound;
+        };
+        match row[b.0].as_deref() {
+            None => BoundNode::Unbound,
+            Some(Value::Node(n)) => BoundNode::Node(*n),
+            Some(_) => BoundNode::Other,
         }
     }
 
@@ -417,9 +442,7 @@ impl<A: Access> Search<'_, '_, A> {
         if let Some(existing) = self.nodes[ni] {
             return Ok(existing == n);
         }
-        if let Some(bound) = self.bound_node(ni, row)
-            && bound != Some(n)
-        {
+        if !self.bound_node(ni, row).admits(n) {
             return Ok(false);
         }
         let Some(weight) = self.ex.graph().node(n) else {
@@ -484,19 +507,22 @@ impl<A: Access> Search<'_, '_, A> {
 
     /// Matches pattern node `ni` to `n` and binds its variable in `row`.
     /// Returns the old slot value for [`Search::unassign_node`]; `None` when
-    /// the pattern node has no variable.
-    fn assign_node(&mut self, ni: usize, n: NodeIndex, row: &mut Row) -> Option<Option<Rc<Value>>> {
+    /// the slot was unbound or the pattern node has no variable.
+    fn assign_node(&mut self, ni: usize, n: NodeIndex, row: &mut Row) -> Option<Rc<Value>> {
         self.nodes[ni] = Some(n);
         let b = self.pattern.nodes[ni].binding?;
-        Some(row[b.0].replace(Rc::new(Value::Node(n))))
+        row[b.0].replace(Rc::new(Value::Node(n)))
     }
 
     /// Reverts [`Search::assign_node`]: unmatches pattern node `ni` and
     /// restores the `saved` slot value in `row`.
-    fn unassign_node(&mut self, ni: usize, saved: Option<Option<Rc<Value>>>, row: &mut Row) {
+    ///
+    /// Only a pattern node with a variable restores its slot, so a `None`
+    /// from a node without a variable changes nothing.
+    fn unassign_node(&mut self, ni: usize, saved: Option<Rc<Value>>, row: &mut Row) {
         self.nodes[ni] = None;
-        if let (Some(b), Some(old)) = (self.pattern.nodes[ni].binding, saved) {
-            row[b.0] = old;
+        if let Some(b) = self.pattern.nodes[ni].binding {
+            row[b.0] = saved;
         }
     }
 
