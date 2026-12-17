@@ -462,7 +462,8 @@ impl<'q, A: Access> Executor<'q, A> {
     /// The row count of `SKIP` / `LIMIT`: a non-negative integer.
     fn count(&self, expr: ExprId, clause: &str) -> Result<usize> {
         match self.eval(expr, &vec![None; self.slots])? {
-            Value::Integer(n) if n >= 0 => Ok(n as usize),
+            // Saturates: no result has more than usize::MAX rows.
+            Value::Integer(n) if n >= 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
             other => Err(CypherError::InvalidQuery(format!(
                 "{clause} expects a non-negative integer, got {other}"
             ))),

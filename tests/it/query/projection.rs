@@ -356,7 +356,7 @@ fn query_rand_is_a_float_in_unit_interval() {
         })
         .collect();
     assert!(values.iter().all(|f| (0.0..1.0).contains(f)));
-    assert!(values.windows(2).any(|w| w[0] != w[1]));
+    assert!(values.windows(2).any(|w| w[0].total_cmp(&w[1]).is_ne()));
 }
 
 #[test]

@@ -39,8 +39,13 @@ impl Rng {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
-        (self.0 % n as u64) as usize
+        usize::try_from(self.0 % u64::try_from(n).unwrap()).unwrap()
     }
+}
+
+/// A node index or a count as a Cypher integer.
+fn count(n: usize) -> i64 {
+    i64::try_from(n).expect("a test graph is small")
 }
 
 fn int(v: &Value) -> i64 {
@@ -64,11 +69,11 @@ fn build(nodes: usize, edges: &[(usize, usize)]) -> Graph<NodeData, EdgeData> {
     let edge_list = Value::List(
         edges
             .iter()
-            .map(|&(a, b)| Value::List(vec![Value::from(a as i64), Value::from(b as i64)]))
+            .map(|&(a, b)| Value::List(vec![Value::from(count(a)), Value::from(count(b))]))
             .collect(),
     );
     let params = Parameters::from([
-        ("n".to_owned(), Value::from(nodes as i64)),
+        ("n".to_owned(), Value::from(count(nodes))),
         ("edges".to_owned(), edge_list),
     ]);
     graph
@@ -106,8 +111,8 @@ fn shortest_variable_length_match_equals_bfs_distance() {
                     .map(heuristic_search::Solution::len)
                     .filter(|&d| d <= MAX_HOPS);
                 let params = Parameters::from([
-                    ("s".to_owned(), Value::from(s as i64)),
-                    ("t".to_owned(), Value::from(t as i64)),
+                    ("s".to_owned(), Value::from(count(s))),
+                    ("t".to_owned(), Value::from(count(t))),
                 ]);
                 let result = graph
                     .cypher_params(
@@ -120,7 +125,7 @@ fn shortest_variable_length_match_equals_bfs_distance() {
                     .unwrap();
                 let got = match result.column("d").next() {
                     Some(Value::Null) | None => None,
-                    Some(v) => Some(int(v) as usize),
+                    Some(v) => Some(usize::try_from(int(v)).unwrap()),
                 };
                 assert_eq!(got, expected, "{s} -> {t} in {edges:?}");
                 reachable += usize::from(got.is_some());
@@ -145,7 +150,7 @@ fn path_functions_agree_on_every_matched_path() {
         // How many relationships join each ordered pair of nodes.
         let mut multiplicity: BTreeMap<(i64, i64), usize> = BTreeMap::new();
         for &(a, b) in &edges {
-            *multiplicity.entry((a as i64, b as i64)).or_default() += 1;
+            *multiplicity.entry((count(a), count(b))).or_default() += 1;
         }
         let graph = build(nodes, &edges);
         let result = graph
@@ -162,7 +167,7 @@ fn path_functions_agree_on_every_matched_path() {
             let (l, r) = (int(row.get("l").unwrap()), int(row.get("r").unwrap()));
             let ns = ints(row.get("ns").unwrap());
             assert_eq!(l, r, "length(p) and relationships(p) in {edges:?}");
-            assert_eq!(ns.len() as i64, l + 1, "nodes(p) in {edges:?}");
+            assert_eq!(count(ns.len()), l + 1, "nodes(p) in {edges:?}");
             assert_eq!(ns[0], int(row.get("s").unwrap()));
             assert_eq!(row.get("first"), Some(&Value::from(true)));
             assert_eq!(row.get("final"), Some(&Value::from(true)));

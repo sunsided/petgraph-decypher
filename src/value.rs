@@ -214,11 +214,39 @@ impl Value {
     /// Integers beyond 2^53 lose precision.
     pub(crate) fn as_f64(&self) -> Option<f64> {
         match self {
-            Value::Integer(i) => Some(*i as f64),
+            Value::Integer(i) => Some(float_from_int(*i)),
             Value::Float(f) => Some(*f),
             _ => None,
         }
     }
+}
+
+/// Converts a length or an index to a Cypher integer.
+///
+/// # Panics
+///
+/// Never in practice: Rust allocations stay below `isize::MAX` bytes, so
+/// every length fits in an `i64`.
+pub(crate) fn int_from_len(n: usize) -> i64 {
+    i64::try_from(n).expect("a length fits in i64: allocations stay below isize::MAX bytes")
+}
+
+/// Converts an integer to the nearest float, as Neo4j's `toFloat` does.
+///
+/// Integers beyond 2^53 round to the nearest representable float.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "rounds to nearest like Java's long-to-double conversion, which Neo4j uses"
+)]
+pub(crate) fn float_from_int(i: i64) -> f64 {
+    i as f64
+}
+
+/// Converts a length or a count to a float.
+///
+/// Counts stay below 2^53 in memory, so the conversion is exact.
+pub(crate) fn float_from_len(n: usize) -> f64 {
+    float_from_int(int_from_len(n))
 }
 
 /// Exact numeric comparison of integers and floats: no rounding through
@@ -245,9 +273,13 @@ fn int_float_cmp(i: i64, f: f64) -> Option<Ordering> {
     if f < -TWO_POW_63 {
         return Some(Ordering::Greater);
     }
-    // In range, so the integral part converts to i64 exactly.
     let whole = f.trunc();
-    Some(i.cmp(&(whole as i64)).then_with(|| {
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "whole is integral and in -2^63..2^63, checked above, so it converts to i64 exactly"
+    )]
+    let whole_int = whole as i64;
+    Some(i.cmp(&whole_int).then_with(|| {
         if f > whole {
             Ordering::Less
         } else if f < whole {
@@ -417,7 +449,7 @@ mod tests {
     #[test]
     fn large_integers_compare_exactly_with_floats() {
         let big = 1_i64 << 53;
-        let (int_above, float_at) = (Value::from(big + 1), Value::from(big as f64));
+        let (int_above, float_at) = (Value::from(big + 1), Value::from(float_from_int(big)));
         assert_eq!(int_above.order(&float_at), Ordering::Greater);
         assert_eq!(int_above.cypher_eq(&float_at), Some(false));
         assert!(!int_above.equivalent(&float_at));
