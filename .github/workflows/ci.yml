@@ -245,7 +245,10 @@ jobs:
       - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-fuzz
-      - run: cargo +nightly fuzz build
+      # The prebuilt cargo-fuzz is a musl binary and defaults to its own target,
+      # where the address sanitizer fails. Build for the runner's host instead.
+      - run: |
+          cargo +nightly fuzz build --target "$(rustc +nightly -vV | sed -n 's/^host: //p')"
         working-directory: fuzz
       - run: cargo fmt --all --check && cargo +nightly clippy --all-targets -- -D warnings
         working-directory: fuzz
