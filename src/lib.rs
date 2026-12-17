@@ -33,7 +33,7 @@
 //!     text[query text] -->|decypher: parse, analyze| hir[HIR]
 //!     hir -->|Query::new: resolve names and functions| query[Query]
 //!     query -->|execute / execute_mut| ops[operations over rows]
-//!     ops -->|success: apply DELETEs| result[QueryResult]
+//!     ops -->|success: apply deletions| result[QueryResult]
 //!     ops -->|error: undo every change| err[CypherError]
 //! ```
 //!
