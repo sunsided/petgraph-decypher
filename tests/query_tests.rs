@@ -1298,7 +1298,7 @@ fn query_numeric_functions_handle_edge_values() {
     let r = g
         .cypher(
             "RETURN round(0.49999999999999994) AS a, round(4503599627370497.0) AS b, \
-             round(2.5) AS c, toInteger(1e30) AS d, toInteger('1e30') AS e, \
+             round(2.5) AS c, toInteger(1e30) AS d, toIntegerOrNull('1e30') AS e, \
              toInteger(-2.7) AS f",
         )
         .unwrap();
@@ -1306,8 +1306,14 @@ fn query_numeric_functions_handle_edge_values() {
     assert_eq!(row.get("a"), Some(&Value::from(0.0)));
     assert_eq!(row.get("b"), Some(&Value::from(4503599627370497.0)));
     assert_eq!(row.get("c"), Some(&Value::from(3.0)));
-    assert_eq!(row.get("d"), Some(&Value::Null));
+    // Saturates like a Java cast, as Neo4j does.
+    assert_eq!(row.get("d"), Some(&Value::from(i64::MAX)));
     assert_eq!(row.get("e"), Some(&Value::Null));
+    // A string too large for an integer is an error, as in Neo4j.
+    assert!(matches!(
+        g.cypher("RETURN toInteger('1e30') AS v"),
+        Err(CypherError::TypeMismatch(_))
+    ));
     assert_eq!(row.get("f"), Some(&Value::from(-2)));
 }
 

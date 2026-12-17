@@ -142,6 +142,13 @@ impl Query {
         catalog
             .register_aggregate("var")
             .register_aggregate("varP")
+            // Neo4j truncates a float precision; decypher wants an integer.
+            .register_function(
+                "round",
+                Signature::new(&[ValueTypes::NUMBER, ValueTypes::NUMBER, ValueTypes::STRING])
+                    .optional(2)
+                    .returns(ValueTypes::FLOAT),
+            )
             .register_function(
                 "length",
                 Signature::new(&[ValueTypes::PATH | ValueTypes::STRING | ValueTypes::LIST])
