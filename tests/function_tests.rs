@@ -100,17 +100,17 @@ fn null_if_and_aliases() {
 }
 
 #[test]
-fn trims_take_an_optional_trim_character() {
+fn trims_take_optional_trim_characters() {
     assert_eq!(ok("btrim('  a  ')"), Value::from("a"));
     assert_eq!(ok("btrim('xxaxx', 'x')"), Value::from("a"));
     assert_eq!(ok("ltrim('xxaxx', 'x')"), Value::from("axx"));
     assert_eq!(ok("rtrim('xxaxx', 'x')"), Value::from("xxa"));
     assert_eq!(ok("ltrim('  a  ')"), Value::from("a  "));
     assert_eq!(ok("btrim(null, 'x')"), Value::Null);
-    assert!(matches!(
-        value_of("btrim('xxaxx', 'xx')"),
-        Err(CypherError::RuntimeError(_))
-    ));
+    // Any of several characters is trimmed, and none for an empty string,
+    // as in Neo4j.
+    assert_eq!(ok("btrim('xyaxy', 'yx')"), Value::from("a"));
+    assert_eq!(ok("btrim('xxaxx', '')"), Value::from("xxaxx"));
 }
 
 #[test]

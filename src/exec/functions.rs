@@ -166,7 +166,6 @@ const SCALARS: &[(&str, Scalar)] = &[
     ("radians", Scalar::Radians),
     ("haversin", Scalar::Haversin),
     ("rand", Scalar::Rand),
-    ("toInt", Scalar::ToInteger),
     ("toBooleanOrNull", Scalar::ToBooleanOrNull),
     ("toIntegerOrNull", Scalar::ToIntegerOrNull),
     ("toFloatOrNull", Scalar::ToFloatOrNull),
@@ -288,6 +287,20 @@ fn to_i64(x: f64) -> Option<i64> {
     (-TWO_POW_63..TWO_POW_63).contains(&t).then_some(t as i64)
 }
 
+/// Parses a float like Java's `Double.parseDouble`, which Neo4j uses: Rust
+/// also reads `inf`, `infinity` and `nan` in any case, Java only `Infinity`
+/// and `NaN`.
+fn parse_float(s: &str) -> Option<f64> {
+    let lower = s.to_ascii_lowercase();
+    if lower.contains("inf") || lower.contains("nan") {
+        let unsigned = s.trim_start_matches(['+', '-']);
+        if unsigned != "Infinity" && unsigned != "NaN" {
+            return None;
+        }
+    }
+    s.parse().ok()
+}
+
 fn int_arg(function: &str, value: &Value) -> Result<Option<i64>, CypherError> {
     match value {
         Value::Null => Ok(None),
@@ -339,8 +352,9 @@ fn convert_or_null(f: Scalar, value: Value) -> Result<Value, CypherError> {
     }
 }
 
-/// `trim`, `ltrim`, `rtrim` and `btrim`: whitespace, or the single character
-/// given as second argument, removed from one or both ends.
+/// `trim`, `ltrim`, `rtrim` and `btrim`: whitespace, or any of the characters
+/// of the second argument, removed from one or both ends. An empty second
+/// argument removes nothing.
 fn trim(f: Scalar, args: &[Value]) -> Result<Value, CypherError> {
     let name = f.name();
     if args.is_empty() || args.len() > 2 {
@@ -355,22 +369,12 @@ fn trim(f: Scalar, args: &[Value]) -> Result<Value, CypherError> {
     let Value::String(s) = &args[0] else {
         return Err(type_error(name, &args[0]));
     };
-    let trim_char = match args.get(1) {
+    let trim_chars = match args.get(1) {
         None => None,
-        Some(Value::String(t)) => {
-            let mut chars = t.chars();
-            match (chars.next(), chars.next()) {
-                (Some(c), None) => Some(c),
-                _ => {
-                    return Err(CypherError::RuntimeError(format!(
-                        "{name}() expects a single trim character, got '{t}'"
-                    )));
-                }
-            }
-        }
+        Some(Value::String(t)) => Some(t.as_str()),
         Some(v) => return Err(type_error(name, v)),
     };
-    let strip = |c: char| trim_char.map_or(c.is_whitespace(), |t| c == t);
+    let strip = |c: char| trim_chars.map_or(c.is_whitespace(), |t| t.contains(c));
     Ok(Value::String(
         match f {
             Scalar::LTrim => s.trim_start_matches(strip),
@@ -451,7 +455,9 @@ fn round(args: &[Value]) -> Result<Value, CypherError> {
     let x = args[0]
         .as_f64()
         .ok_or_else(|| type_error("round", &args[0]))?;
+    // A float precision is truncated, as Neo4j does.
     let precision = match args.get(1) {
+        Some(Value::Float(p)) => to_i64(*p).ok_or_else(|| type_error("round", &args[1]))?,
         Some(p) => int_arg("round", p)?.unwrap_or(0),
         None => 0,
     };
@@ -648,15 +654,27 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             arity(name, &args, 1)?;
             Ok(match &args[0] {
                 Value::Integer(i) => Value::Integer(*i),
-                Value::Float(x) => to_i64(*x).map_or(Value::Null, Value::Integer),
+                // Truncates like a Java cast, as Neo4j does: NaN is 0, and
+                // values out of range saturate.
+                #[allow(clippy::cast_possible_truncation)]
+                Value::Float(x) => Value::Integer(*x as i64),
                 Value::Boolean(b) => Value::Integer(i64::from(*b)),
-                Value::String(s) => {
-                    let s = s.trim();
-                    s.parse::<i64>()
-                        .ok()
-                        .or_else(|| s.parse::<f64>().ok().and_then(to_i64))
-                        .map_or(Value::Null, Value::Integer)
-                }
+                // Unlike `toFloat`, Neo4j does not trim the string first, so
+                // `toInteger(' 42')` is `null`.
+                Value::String(s) => match (s.parse::<i64>(), parse_float(s)) {
+                    (Ok(i), _) => Value::Integer(i),
+                    (Err(_), None) => Value::Null,
+                    (Err(_), Some(x)) if !x.is_finite() => Value::Null,
+                    // Neo4j reports a finite number that does not fit an integer.
+                    (Err(_), Some(x)) => match to_i64(x) {
+                        Some(i) => Value::Integer(i),
+                        None => {
+                            return Err(CypherError::TypeMismatch(format!(
+                                "integer, {s}, is too large"
+                            )));
+                        }
+                    },
+                },
                 Value::Null => Value::Null,
                 v => return Err(type_error("toInteger", v)),
             })
@@ -666,7 +684,7 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             Ok(match &args[0] {
                 Value::Integer(i) => Value::Float(*i as f64),
                 Value::Float(x) => Value::Float(*x),
-                Value::String(s) => s.trim().parse::<f64>().map_or(Value::Null, Value::Float),
+                Value::String(s) => parse_float(s.trim()).map_or(Value::Null, Value::Float),
                 Value::Null => Value::Null,
                 v => return Err(type_error("toFloat", v)),
             })
@@ -699,6 +717,10 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
                 Value::String(s) => s,
                 v => return Err(type_error("substring", v)),
             };
+            // Neo4j checks the indices only for a non-empty string.
+            if s.is_empty() {
+                return Ok(Value::String(String::new()));
+            }
             let start = int_arg("substring", &args[1])?.unwrap_or(0);
             let len = args
                 .get(2)
@@ -726,6 +748,10 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
                 Value::String(s) => s,
                 v => return Err(type_error(name, v)),
             };
+            // Neo4j checks the length of `left` only for a non-empty string.
+            if f == S::Left && s.is_empty() {
+                return Ok(Value::String(String::new()));
+            }
             let n = match int_arg(name, &args[1])? {
                 Some(n) if n >= 0 => n as usize,
                 Some(_) => {
@@ -792,7 +818,8 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             match &args[0] {
                 Value::Null => Ok(Value::Null),
                 Value::Integer(i) => Ok(Value::Integer(i.signum())),
-                Value::Float(x) if *x == 0.0 => Ok(Value::Integer(0)),
+                // Neo4j gives 0 for NaN as for zero.
+                Value::Float(x) if *x == 0.0 || x.is_nan() => Ok(Value::Integer(0)),
                 Value::Float(x) => Ok(Value::Integer(if *x > 0.0 { 1 } else { -1 })),
                 v => Err(type_error("sign", v)),
             }
@@ -1054,6 +1081,9 @@ impl Accumulator {
             }
             A::StDev | A::StDevP | A::Var | A::VarP => {
                 let xs = numbers(self.function.name())?;
+                if xs.is_empty() {
+                    return Ok(Value::Null);
+                }
                 let n = xs.len() as f64;
                 // Sample statistics divide by n - 1, population ones by n.
                 let denominator = if matches!(self.function, A::StDev | A::Var) {
@@ -1100,7 +1130,15 @@ impl Accumulator {
                     xs.sort_by(|a, b| a.total_cmp(b));
                     let rank = p * (xs.len() - 1) as f64;
                     let (lo, hi) = (rank.floor() as usize, rank.ceil() as usize);
-                    Value::Float(xs[lo] + (xs[hi] - xs[lo]) * (rank - lo as f64))
+                    if lo == hi {
+                        // An exact rank returns that input as it is, an integer
+                        // staying an integer, as Neo4j does.
+                        let mut values = self.values;
+                        values.sort_by(Value::order);
+                        values.swap_remove(lo)
+                    } else {
+                        Value::Float(xs[lo] + (xs[hi] - xs[lo]) * (rank - lo as f64))
+                    }
                 }
             }
         })
