@@ -353,3 +353,16 @@ fn value_type_names_normalized_types() {
         ]
     );
 }
+
+#[test]
+fn exists_checks_a_property() {
+    // Gone from Neo4j 5, so the conformance suite cannot record it.
+    let g = petgraph_decypher::build_graph_from_cypher("CREATE (:P {name: 'a', n: null})").unwrap();
+    let r = g
+        .cypher("MATCH (p:P) RETURN exists(p.name) AS a, exists(p.n) AS b, exists(p.x) AS c")
+        .unwrap();
+    let row = r.rows().next().unwrap();
+    assert_eq!(row.get("a"), Some(&Value::from(true)));
+    assert_eq!(row.get("b"), Some(&Value::from(false)));
+    assert_eq!(row.get("c"), Some(&Value::from(false)));
+}

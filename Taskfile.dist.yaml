@@ -43,6 +43,26 @@ tasks:
     cmds:
       - cargo test --test tck
 
+  test:conformance:
+    desc: Run the function conformance suite (CONFORMANCE_BLESS=1 regenerates known failures)
+    preconditions:
+      - sh: command -v cargo >/dev/null 2>&1
+        msg: cargo is not installed. Please install Rust via https://rustup.rs
+    cmds:
+      - cargo test --test conformance
+
+  conformance:record:
+    desc: Re-record the function conformance suite from Neo4j 5.26 (needs Docker)
+    preconditions:
+      - sh: command -v docker >/dev/null 2>&1
+        msg: Docker is needed to run Neo4j
+    env:
+      NEO4J5_URL: http://localhost:17474
+    cmds:
+      - docker compose up -d --wait
+      - defer: docker compose down -v
+      - cargo test --test conformance_record -- --nocapture {{.CLI_ARGS}}
+
   build:
     desc: Build the workspace
     preconditions:

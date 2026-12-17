@@ -9,7 +9,15 @@ authors = ["Markus Mayer <widemeadows@gmail.com>"]
 readme = "README.md"
 keywords = ["petgraph", "cypher", "opencypher", "graph"]
 categories = ["data-structures"]
-exclude = ["tests/tck/", "tests/tck.rs"]
+exclude = [
+    "tests/tck/",
+    "tests/tck.rs",
+    "tests/conformance/",
+    "tests/conformance.rs",
+    "tests/conformance_record.rs",
+    "tests/path_oracle.rs",
+    "docker-compose.yml",
+]
 
 [dependencies]
 petgraph = "0.8"
@@ -17,6 +25,16 @@ decypher = "0.6.1"
 thiserror = "2"
 
 # openCypher TCK execution suite; see tests/tck/README.md.
+[dev-dependencies]
+constraint-search = "0.1"
+heuristic-search = "0.5"
+serde_json = "1"
+
 [[test]]
 name = "tck"
+harness = false
+
+# Function conformance suite, recorded from Neo4j; see tests/conformance/README.md.
+[[test]]
+name = "conformance"
 harness = false
