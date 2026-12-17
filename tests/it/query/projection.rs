@@ -69,7 +69,7 @@ fn query_order_by_asc() {
     let g = build_graph_from_cypher(THREE_AGES).unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.name AS name ORDER BY n.age"#)
+        .cypher(r"MATCH (n:Person) RETURN n.name AS name ORDER BY n.age")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Bob", "Alice", "Charlie"]);
 }
@@ -79,7 +79,7 @@ fn query_order_by_desc() {
     let g = build_graph_from_cypher(THREE_AGES).unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.name AS name ORDER BY n.age DESC"#)
+        .cypher(r"MATCH (n:Person) RETURN n.name AS name ORDER BY n.age DESC")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Charlie", "Alice", "Bob"]);
 }
@@ -94,7 +94,7 @@ fn query_limit() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.name AS name LIMIT 2"#)
+        .cypher(r"MATCH (n:Person) RETURN n.name AS name LIMIT 2")
         .unwrap();
     assert_eq!(result.len(), 2);
 }
@@ -109,7 +109,7 @@ fn query_skip() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.name AS name SKIP 1"#)
+        .cypher(r"MATCH (n:Person) RETURN n.name AS name SKIP 1")
         .unwrap();
     assert_eq!(result.len(), 2);
 }
@@ -125,7 +125,7 @@ fn query_skip_and_limit() {
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.name AS name ORDER BY name SKIP 1 LIMIT 2"#)
+        .cypher(r"MATCH (n:Person) RETURN n.name AS name ORDER BY name SKIP 1 LIMIT 2")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Bob", "Charlie"]);
 }
@@ -133,24 +133,24 @@ fn query_skip_and_limit() {
 #[test]
 fn query_distinct() {
     let g = build_graph_from_cypher(
-        r#"CREATE (a:Person {age: 30})
+        r"CREATE (a:Person {age: 30})
            CREATE (b:Person {age: 30})
-           CREATE (c:Person {age: 25})"#,
+           CREATE (c:Person {age: 25})",
     )
     .unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN DISTINCT n.age AS age ORDER BY age"#)
+        .cypher(r"MATCH (n:Person) RETURN DISTINCT n.age AS age ORDER BY age")
         .unwrap();
     assert_eq!(column(&result, "age"), [Value::from(25), Value::from(30)]);
 }
 
 #[test]
 fn query_function_tostring() {
-    let g = build_graph_from_cypher(r#"CREATE (n:Person {age: 30})"#).unwrap();
+    let g = build_graph_from_cypher(r"CREATE (n:Person {age: 30})").unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN toString(n.age) AS s"#)
+        .cypher(r"MATCH (n:Person) RETURN toString(n.age) AS s")
         .unwrap();
     assert_eq!(strings(&result, "s"), ["30"]);
 }
@@ -160,7 +160,7 @@ fn query_function_to_upper() {
     let g = build_graph_from_cypher(r#"CREATE (n:Person {name: "Alice"})"#).unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN toUpper(n.name) AS name"#)
+        .cypher(r"MATCH (n:Person) RETURN toUpper(n.name) AS name")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["ALICE"]);
 }
@@ -170,7 +170,7 @@ fn query_function_size() {
     let g = build_graph_from_cypher(r#"CREATE (n:Person {name: "Alice"})"#).unwrap();
 
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN size(n.name) AS len"#)
+        .cypher(r"MATCH (n:Person) RETURN size(n.name) AS len")
         .unwrap();
     assert_eq!(column(&result, "len"), [Value::from(5)]);
 }
@@ -181,7 +181,7 @@ fn query_return_parameter_value() {
 
     let result = g
         .cypher_params(
-            r#"MATCH (n:Person) RETURN $requested_name AS name LIMIT 1"#,
+            r"MATCH (n:Person) RETURN $requested_name AS name LIMIT 1",
             &params([("requested_name", "Alice".into())]),
         )
         .unwrap();
@@ -194,7 +194,7 @@ fn query_function_argument_parameter() {
 
     let result = g
         .cypher_params(
-            r#"MATCH (n:Person) RETURN toUpper($name) AS upper LIMIT 1"#,
+            r"MATCH (n:Person) RETURN toUpper($name) AS upper LIMIT 1",
             &params([("name", "Alice".into())]),
         )
         .unwrap();

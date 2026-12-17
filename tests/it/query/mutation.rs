@@ -140,7 +140,7 @@ fn query_mut_merge_does_not_duplicate() {
     let mut g = build_graph_from_cypher(r#"CREATE (a:Person {name: "Alice"})"#).unwrap();
 
     // Merge a pattern that matches the existing node (anonymous node with label)
-    g.cypher_mut(r#"MERGE (n:Person)"#).unwrap();
+    g.cypher_mut(r"MERGE (n:Person)").unwrap();
     // The existing node matches, so no new node should be created
     assert_eq!(g.node_count(), 1);
 }
@@ -178,8 +178,8 @@ fn query_cypher_mut_accepts_return_clause() {
 fn query_mut_set_property() {
     let mut g = build_graph_from_cypher(r#"CREATE (n:Person {name: "Alice"})"#).unwrap();
 
-    g.cypher_mut(r#"MATCH (n:Person) SET n.age = 30"#).unwrap();
-    let result = g.cypher(r#"MATCH (n:Person) RETURN n.age AS age"#).unwrap();
+    g.cypher_mut(r"MATCH (n:Person) SET n.age = 30").unwrap();
+    let result = g.cypher(r"MATCH (n:Person) RETURN n.age AS age").unwrap();
     assert_eq!(column(&result, "age"), [Value::from(30)]);
 }
 
@@ -192,7 +192,7 @@ fn query_mut_with_parameters() {
     .unwrap();
 
     g.cypher_mut_params(
-        r#"MATCH (n:Person) WHERE n.name = $name SET n.seen = true"#,
+        r"MATCH (n:Person) WHERE n.name = $name SET n.seen = true",
         &params([("name", "Alice".into())]),
     )
     .unwrap();
@@ -203,7 +203,7 @@ fn query_mut_with_parameters() {
 
     // Without the parameter the query fails instead of matching nothing.
     let err = g
-        .cypher_mut(r#"MATCH (n:Person) WHERE n.name = $name SET n.seen = true"#)
+        .cypher_mut(r"MATCH (n:Person) WHERE n.name = $name SET n.seen = true")
         .unwrap_err();
     assert!(
         matches!(&err, CypherError::InvalidQuery(msg) if msg.contains("name")),
@@ -215,17 +215,17 @@ fn query_mut_with_parameters() {
 fn query_mut_remove_property() {
     let mut g = build_graph_from_cypher(r#"CREATE (n:Person {name: "Alice", age: 30})"#).unwrap();
 
-    g.cypher_mut(r#"MATCH (n:Person) REMOVE n.age"#).unwrap();
-    let result = g.cypher(r#"MATCH (n:Person) RETURN n.age AS age"#).unwrap();
+    g.cypher_mut(r"MATCH (n:Person) REMOVE n.age").unwrap();
+    let result = g.cypher(r"MATCH (n:Person) RETURN n.age AS age").unwrap();
     assert_eq!(column(&result, "age"), [Value::Null]);
 }
 
 #[test]
 fn query_mut_set_labels() {
     let mut g = build_graph_from_cypher(r#"CREATE (n:Person {name: "Alice"})"#).unwrap();
-    g.cypher_mut(r#"MATCH (n:Person) SET n:Employee"#).unwrap();
+    g.cypher_mut(r"MATCH (n:Person) SET n:Employee").unwrap();
     let result = g
-        .cypher(r#"MATCH (n:Employee) RETURN n.name AS name"#)
+        .cypher(r"MATCH (n:Employee) RETURN n.name AS name")
         .unwrap();
     assert_eq!(strings(&result, "name"), ["Alice"]);
 }
@@ -233,8 +233,8 @@ fn query_mut_set_labels() {
 #[test]
 fn query_mut_remove_labels() {
     let mut g = build_graph_from_cypher(r#"CREATE (n:Person:Employee {name: "Alice"})"#).unwrap();
-    g.cypher_mut(r#"MATCH (n) REMOVE n:Employee"#).unwrap();
-    let result = g.cypher(r#"MATCH (n:Employee) RETURN n"#).unwrap();
+    g.cypher_mut(r"MATCH (n) REMOVE n:Employee").unwrap();
+    let result = g.cypher(r"MATCH (n:Employee) RETURN n").unwrap();
     assert!(result.is_empty());
     let node = g.node_indices().next().unwrap();
     assert_eq!(g[node].labels, ["Person"]);
@@ -268,7 +268,7 @@ fn query_mut_merge_on_create() {
     g.cypher_mut(r#"MERGE (n:Person {name: "Alice"}) ON CREATE SET n.created = true"#)
         .unwrap();
     let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.created AS created"#)
+        .cypher(r"MATCH (n:Person) RETURN n.created AS created")
         .unwrap();
     assert_eq!(column(&result, "created"), [Value::from(true)]);
 }
@@ -279,9 +279,7 @@ fn query_mut_merge_on_match() {
 
     g.cypher_mut(r#"MERGE (n:Person {name: "Alice"}) ON MATCH SET n.seen = true"#)
         .unwrap();
-    let result = g
-        .cypher(r#"MATCH (n:Person) RETURN n.seen AS seen"#)
-        .unwrap();
+    let result = g.cypher(r"MATCH (n:Person) RETURN n.seen AS seen").unwrap();
     assert_eq!(column(&result, "seen"), [Value::from(true)]);
     assert_eq!(g.node_count(), 1);
 }

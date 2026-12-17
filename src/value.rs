@@ -52,11 +52,13 @@ pub struct Path {
 
 impl Value {
     /// Whether the value is `null`.
+    #[must_use]
     pub fn is_null(&self) -> bool {
         matches!(self, Value::Null)
     }
 
     /// The Cypher type name, as used in error messages.
+    #[must_use]
     pub fn type_name(&self) -> &'static str {
         match self {
             Value::Null => "NULL",
@@ -101,6 +103,7 @@ impl Value {
     ///
     /// Integers and floats compare numerically, `NaN` equals nothing, and
     /// lists and maps compare element-wise with `null` propagation.
+    #[must_use]
     pub fn cypher_eq(&self, other: &Value) -> Option<bool> {
         match (self, other) {
             (Value::Null, _) | (_, Value::Null) => None,
@@ -126,6 +129,7 @@ impl Value {
 
     /// Cypher comparison (`<`, `>`, …): `None` when the values are not
     /// comparable (different types, `null`, or `NaN`).
+    #[must_use]
     pub fn cypher_cmp(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
             (Value::Integer(a), Value::Integer(b)) => Some(a.cmp(b)),
@@ -150,6 +154,7 @@ impl Value {
     /// The total order `ORDER BY`, `min` and `max` use: maps, nodes,
     /// relationships, lists, paths, strings, booleans, numbers (`NaN` last),
     /// then `null`.
+    #[must_use]
     pub fn order(&self, other: &Value) -> Ordering {
         let rank = |v: &Value| match v {
             Value::Map(_) => 0,
@@ -199,6 +204,7 @@ impl Value {
 
     /// Equivalence used for grouping, `DISTINCT` and `UNION`: like `=`, but
     /// `null` equals `null` and `NaN` equals `NaN`.
+    #[must_use]
     pub fn equivalent(&self, other: &Value) -> bool {
         self.order(other) == Ordering::Equal
     }

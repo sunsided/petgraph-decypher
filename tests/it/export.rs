@@ -19,7 +19,7 @@ fn props<const N: usize>(entries: [(&str, Value); N]) -> Properties {
 fn node(labels: &[&str], properties: Properties) -> NodeData {
     NodeData {
         variable: None,
-        labels: labels.iter().map(|l| l.to_string()).collect(),
+        labels: labels.iter().map(ToString::to_string).collect(),
         properties,
     }
 }

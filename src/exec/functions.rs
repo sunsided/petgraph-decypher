@@ -659,9 +659,10 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             arity(name, &args, 1)?;
             Ok(match &args[0] {
                 Value::Integer(i) => Value::Integer(*i),
-                // Truncates like a Java cast, as Neo4j does: NaN is 0, and
-                // values out of range saturate.
-                #[allow(clippy::cast_possible_truncation)]
+                #[expect(
+                    clippy::cast_possible_truncation,
+                    reason = "Neo4j truncates like a Java cast: NaN gives 0 and values out of range saturate, as `as` does"
+                )]
                 Value::Float(x) => Value::Integer(*x as i64),
                 Value::Boolean(b) => Value::Integer(i64::from(*b)),
                 // Unlike `toFloat`, Neo4j does not trim the string first, so
@@ -937,7 +938,7 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
     }
 }
 
-/// 64 random bits. Not cryptographic: every `RandomState` gets fresh SipHash
+/// 64 random bits. Not cryptographic: every `RandomState` gets fresh `SipHash`
 /// keys, so hashing nothing yields new random bits.
 fn random_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher, RandomState};
@@ -1109,7 +1110,7 @@ impl Accumulator {
                     values.swap_remove(idx.min(values.len() - 1))
                 } else {
                     let mut xs = numbers("percentile")?;
-                    xs.sort_by(|a, b| a.total_cmp(b));
+                    xs.sort_by(f64::total_cmp);
                     let rank = p * (xs.len() - 1) as f64;
                     let (lo, hi) = (rank.floor() as usize, rank.ceil() as usize);
                     if lo == hi {

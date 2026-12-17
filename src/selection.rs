@@ -92,26 +92,31 @@ impl Selection {
     }
 
     /// Whether `node` is selected.
+    #[must_use]
     pub fn contains_node(&self, node: NodeIndex) -> bool {
         self.nodes.contains(&node)
     }
 
     /// Whether `edge` is selected.
+    #[must_use]
     pub fn contains_edge(&self, edge: EdgeIndex) -> bool {
         self.edges.contains(&edge)
     }
 
     /// The number of selected nodes.
+    #[must_use]
     pub fn node_count(&self) -> usize {
         self.nodes.len()
     }
 
     /// The number of selected relationships.
+    #[must_use]
     pub fn edge_count(&self) -> usize {
         self.edges.len()
     }
 
     /// Whether nothing is selected.
+    #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty() && self.edges.is_empty()
     }
@@ -203,11 +208,13 @@ pub struct Subgraph<N, E> {
 
 impl<N, E> Subgraph<N, E> {
     /// The original index of `node`, a node of [`Subgraph::graph`].
+    #[must_use]
     pub fn original_node(&self, node: NodeIndex) -> Option<NodeIndex> {
         self.nodes.get(node.index()).copied()
     }
 
     /// The original index of `edge`, an edge of [`Subgraph::graph`].
+    #[must_use]
     pub fn original_edge(&self, edge: EdgeIndex) -> Option<EdgeIndex> {
         self.edges.get(edge.index()).copied()
     }

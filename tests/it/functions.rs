@@ -235,7 +235,10 @@ fn timestamp_is_fixed_for_the_whole_query() {
 }
 
 #[test]
-#[allow(clippy::approx_constant)] // 3.142 is the manual's expected result, not pi
+#[expect(
+    clippy::approx_constant,
+    reason = "3.142 is the result that the Neo4j manual gives, not an approximation of pi"
+)]
 fn round_follows_the_manual_examples() {
     let f = |expr: &str| match ok(expr) {
         Value::Float(x) => x,

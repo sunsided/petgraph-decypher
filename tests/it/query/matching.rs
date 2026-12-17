@@ -100,7 +100,7 @@ fn query_match_two_hop_path() {
 
 #[test]
 fn query_match_chain_partial() {
-    let g = build_graph_from_cypher(r#"CREATE (a)-[:E]->(b)-[:E]->(c)-[:E]->(d)"#).unwrap();
+    let g = build_graph_from_cypher(r"CREATE (a)-[:E]->(b)-[:E]->(c)-[:E]->(d)").unwrap();
 
     // Match two hops: there are 2 such paths in a 4-node chain: a→b→c and b→c→d
     let result = g.cypher("MATCH (a)-[:E]->(b)-[:E]->(c) RETURN a").unwrap();
