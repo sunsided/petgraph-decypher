@@ -1,6 +1,7 @@
 //! Graph access for the executor, and the updating clauses.
 
 use decypher::hir::ops::{MergeOp, RemoveItem, SetItem};
+use decypher::hir::pattern::LabelExpr;
 use decypher::hir::{ExprKind, GraphPattern, RelationshipDirection};
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
@@ -393,12 +394,14 @@ impl<'q, A: Access> Executor<'q, A> {
             rels.push(id);
         }
 
-        for path in &pattern.path_bindings {
+        for path in &pattern.paths {
             let value = Value::Path(crate::value::Path {
                 nodes: path.nodes.iter().map(|&i| nodes[i]).collect(),
                 relationships: path.relationships.iter().map(|&i| rels[i]).collect(),
             });
-            row[path.binding.0] = Some(value);
+            for binding in path.binding.into_iter().chain(path.subpath_binding) {
+                row[binding.0] = Some(value.clone());
+            }
         }
         Ok(())
     }
@@ -418,6 +421,52 @@ impl<'q, A: Access> Executor<'q, A> {
     fn label(&self, label: decypher::hir::arena::LabelId) -> &'q str {
         let q: &'q Unit = self.q;
         &q.labels[label.0]
+    }
+
+    /// The property key of `n[key]` in `SET` / `REMOVE`.
+    fn dynamic_key(&self, key: decypher::hir::ExprId, row: &Row) -> Result<String> {
+        match self.eval(key, row)? {
+            Value::String(k) => Ok(k),
+            other => Err(CypherError::TypeMismatch(format!(
+                "a dynamic property key must be a string, got {}",
+                other.type_name()
+            ))),
+        }
+    }
+
+    /// The labels of `SET n:…` / `REMOVE n:…`: static names, and dynamic ones
+    /// (`$(expr)`) that evaluate to a string or a list of strings.
+    fn label_names(&self, labels: &[LabelExpr], row: &Row) -> Result<Vec<String>> {
+        let not_a_string = |v: &Value| {
+            CypherError::TypeMismatch(format!(
+                "a dynamic label must be a string, got {}",
+                v.type_name()
+            ))
+        };
+        let mut names = Vec::new();
+        for label in labels {
+            match label {
+                LabelExpr::Name(id) => names.push(self.label(*id).to_owned()),
+                LabelExpr::Dynamic(e) => match self.eval(*e, row)? {
+                    Value::String(s) => names.push(s),
+                    Value::List(items) => {
+                        for item in items {
+                            match item {
+                                Value::String(s) => names.push(s),
+                                other => return Err(not_a_string(&other)),
+                            }
+                        }
+                    }
+                    other => return Err(not_a_string(&other)),
+                },
+                other => {
+                    return Err(CypherError::InvalidQuery(format!(
+                        "cannot set or remove the label expression {other:?}"
+                    )));
+                }
+            }
+        }
+        Ok(names)
     }
 
     /// `MERGE`: the matches of the pattern, or the pattern created once.
@@ -506,15 +555,7 @@ impl<'q, A: Access> Executor<'q, A> {
                 }
                 SetItem::SetDynamicProperty { entity, key, value } => {
                     let base = self.eval(*entity, row)?;
-                    let key = match self.eval(*key, row)? {
-                        Value::String(k) => k,
-                        other => {
-                            return Err(CypherError::TypeMismatch(format!(
-                                "a dynamic property key must be a string, got {}",
-                                other.type_name()
-                            )));
-                        }
-                    };
+                    let key = self.dynamic_key(*key, row)?;
                     let value = self.eval(*value, row)?;
                     if let Some(element) = self.element(base, "SET")? {
                         self.set_value(element, &key, value)?;
@@ -557,9 +598,8 @@ impl<'q, A: Access> Executor<'q, A> {
                     match row[node.0].clone().unwrap_or_default() {
                         Value::Null => {}
                         Value::Node(n) => {
-                            for l in labels {
-                                let label = self.label(*l);
-                                self.access.set_label(n, label, true)?;
+                            for label in self.label_names(labels, row)? {
+                                self.access.set_label(n, &label, true)?;
                             }
                         }
                         other => {
@@ -592,13 +632,19 @@ impl<'q, A: Access> Executor<'q, A> {
                         self.access.set_property(element, key, Value::Null)?;
                     }
                 }
+                RemoveItem::DynamicProperty { entity, key } => {
+                    let base = self.eval(*entity, row)?;
+                    let key = self.dynamic_key(*key, row)?;
+                    if let Some(element) = self.element(base, "REMOVE")? {
+                        self.access.set_property(element, &key, Value::Null)?;
+                    }
+                }
                 RemoveItem::Labels { node, labels } => {
                     match row[node.0].clone().unwrap_or_default() {
                         Value::Null => {}
                         Value::Node(n) => {
-                            for l in labels {
-                                let label = self.label(*l);
-                                self.access.set_label(n, label, false)?;
+                            for label in self.label_names(labels, row)? {
+                                self.access.set_label(n, &label, false)?;
                             }
                         }
                         other => {

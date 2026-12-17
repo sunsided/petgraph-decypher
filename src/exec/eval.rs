@@ -314,6 +314,7 @@ impl<A: Access> Executor<'_, A> {
                 variable,
                 list,
                 expression,
+                predicate: None,
             } => {
                 let items = match self.eval(*list, row)? {
                     Value::Null => return Ok(Value::Null),
@@ -329,6 +330,9 @@ impl<A: Access> Executor<'_, A> {
                 }
                 Ok(inner[accumulator.0].take().unwrap_or_default())
             }
+            // shortcut: allReduce is rejected rather than evaluated; implement
+            // it with quantified path patterns, where it is used.
+            ExprKind::Reduce { .. } => Err(CypherError::Unsupported("allReduce".into())),
             ExprKind::NodeLabels { base, labels } => match self.eval(*base, row)? {
                 Value::Null => Ok(Value::Null),
                 Value::Node(n) => {
@@ -442,6 +446,15 @@ impl<A: Access> Executor<'_, A> {
             )),
             ExprKind::IsNormalized { .. } => Err(CypherError::Unsupported("IS NORMALIZED".into())),
             ExprKind::IsTyped { .. } => Err(CypherError::Unsupported("type predicates".into())),
+            ExprKind::MapComprehension { .. } => {
+                Err(CypherError::Unsupported("map comprehensions".into()))
+            }
+            ExprKind::Chronological { .. } => Err(CypherError::Unsupported(
+                "chronological comparisons (IS BEFORE, IS AFTER, …)".into(),
+            )),
+            ExprKind::InterpolatedString { .. } => {
+                Err(CypherError::Unsupported("interpolated strings".into()))
+            }
         }
     }
 

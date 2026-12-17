@@ -1353,12 +1353,18 @@ fn query_rand_is_a_float_in_unit_interval() {
 fn query_rejects_pattern_syntax_the_engine_would_ignore() {
     let g = build_graph_from_cypher("CREATE (:P {a: 1})-[:K {w: 1}]->(:P {a: 2})").unwrap();
     for query in [
-        "MATCH (n:P WHERE n.a > 1) RETURN n",
-        "MATCH (a)-[r:K WHERE r.w > 1]->(b) RETURN b",
         "MATCH p = shortestPath((a)-[*]-(b)) RETURN p",
         "MATCH p = allShortestPaths((a)-[*]-(b)) RETURN p",
+        "MATCH p = SHORTEST 1 (a)-[*]-(b) RETURN p",
         "MATCH (a) ((x)-[:K]->(y)){1,2} (b) RETURN b",
-        "RETURN [(a)-[r WHERE r.w > 1]->(b) | b] AS bs",
+        "MATCH (a)-[:K]->{1,2}(b) RETURN b",
+        "MATCH ACYCLIC (a)-[*]-(b) RETURN b",
+        "MATCH REPEATABLE ELEMENTS (a)-[*]-(b) RETURN b",
+        "EXPLAIN MATCH (n) RETURN n",
+        "{ RETURN 1 AS x }",
+        "{ RETURN 1 AS x } UNION { RETURN 2 AS x }",
+        "RETURN 1 AS x UNION { RETURN 2 AS x NEXT RETURN x }",
+        "RETURN 1 AS x NEXT RETURN x",
     ] {
         assert!(
             matches!(g.cypher(query), Err(CypherError::Unsupported(_))),
@@ -1372,6 +1378,22 @@ fn query_rejects_pattern_syntax_the_engine_would_ignore() {
     ] {
         assert!(g.cypher(query).is_ok(), "{query} should run");
     }
+}
+
+#[test]
+fn inline_pattern_where_filters_matches() {
+    let g = build_graph_from_cypher("CREATE (:P {a: 1})-[:K {w: 1}]->(:P {a: 2})").unwrap();
+    let count = |query: &str| g.cypher(query).unwrap().rows().count();
+    assert_eq!(count("MATCH (n:P WHERE n.a > 1) RETURN n"), 1);
+    assert_eq!(count("MATCH (a)-[r:K WHERE r.w > 1]->(b) RETURN b"), 0);
+    assert_eq!(count("MATCH (a WHERE a.a < b.a)-->(b) RETURN b"), 1);
+    let r = g
+        .cypher("RETURN [(a)-[r WHERE r.w >= 1]->(b) | b.a] AS bs")
+        .unwrap();
+    assert_eq!(
+        r.rows().next().unwrap().get("bs"),
+        Some(&Value::List(vec![Value::from(2)]))
+    );
 }
 
 #[test]
@@ -1398,4 +1420,43 @@ fn query_mut_rejects_labels_create_would_drop() {
         .cypher_params("MATCH (n:$($l)) RETURN count(n) AS c", &p)
         .unwrap();
     assert_eq!(column(&r, "c"), vec![Value::from(1)]);
+}
+
+#[test]
+fn dynamic_any_and_all_labels_and_types() {
+    let g = build_graph_from_cypher("CREATE (:P)-[:K]->(:Q)-[:L]->(:P:Q)").unwrap();
+    let count = |query: &str| g.cypher(query).unwrap().rows().count();
+    assert_eq!(count("MATCH (n:$any(['P', 'X'])) RETURN n"), 2);
+    assert_eq!(count("MATCH (n:$all(['P', 'Q'])) RETURN n"), 1);
+    assert_eq!(count("MATCH ()-[r:$any(['K', 'L'])]->() RETURN r"), 2);
+    assert_eq!(count("MATCH ()-[r:$all(['K', 'L'])]->() RETURN r"), 0);
+    assert_eq!(count("MATCH ()-[r:$(['K'])]->() RETURN r"), 1);
+}
+
+#[test]
+fn set_and_remove_dynamic_labels_and_keys() {
+    let mut g = build_graph_from_cypher("CREATE (:P {a: 1, b: 2})").unwrap();
+    let p = params([("l", Value::from("Q")), ("k", Value::from("a"))]);
+    g.cypher_mut_params("MATCH (n:P) SET n:$($l):$(['R', 'S'])", &p)
+        .unwrap();
+    let labels = g.cypher("MATCH (n) RETURN labels(n) AS l").unwrap();
+    assert_eq!(
+        labels.rows().next().unwrap().get("l"),
+        Some(&Value::List(
+            ["P", "Q", "R", "S"].into_iter().map(Value::from).collect()
+        ))
+    );
+    g.cypher_mut_params("MATCH (n) REMOVE n:$($l), n[$k]", &p)
+        .unwrap();
+    let r = g
+        .cypher("MATCH (n) RETURN labels(n) AS l, keys(n) AS k")
+        .unwrap();
+    let row = r.rows().next().unwrap();
+    assert_eq!(
+        row.get("l"),
+        Some(&Value::List(
+            ["P", "R", "S"].into_iter().map(Value::from).collect()
+        ))
+    );
+    assert_eq!(row.get("k"), Some(&Value::List(vec![Value::from("b")])));
 }

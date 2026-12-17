@@ -1,6 +1,6 @@
 //! Pattern matching by backtracking over one mutable row.
 
-use decypher::hir::pattern::{LabelExpr, PathBinding};
+use decypher::hir::pattern::{LabelExpr, PathMode, PathPattern, PathSelector};
 use decypher::hir::{ExprId, GraphPattern, RelationshipDirection, RelationshipLength};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
@@ -44,6 +44,7 @@ impl<'q, A: Access> Executor<'q, A> {
         predicates: &[ExprId],
         limit: Option<usize>,
     ) -> Result<Vec<Row>> {
+        reject_unsupported(pattern)?;
         let node_props = pattern
             .nodes
             .iter()
@@ -83,10 +84,14 @@ impl<'q, A: Access> Executor<'q, A> {
             return self.match_pattern(pattern, row, &[], None);
         };
         let mut pattern = pattern.clone();
-        pattern.path_bindings.push(PathBinding {
-            binding,
+        pattern.paths.push(PathPattern {
+            binding: Some(binding),
+            subpath_binding: None,
+            selector: PathSelector::All,
+            mode: None,
             nodes: (0..pattern.nodes.len()).collect(),
             relationships: (0..pattern.relationships.len()).collect(),
+            quantified: Vec::new(),
         });
         self.match_pattern(&pattern, row, &[], None)
     }
@@ -107,32 +112,10 @@ impl<'q, A: Access> Executor<'q, A> {
                 &self.q.labels[id.0]
             }),
             LabelExpr::Wildcard => any,
-            // A `null` label, or a `null` in a label list, matches nothing.
-            LabelExpr::Dynamic(e) => match self.eval(*e, row)? {
-                Value::Null => false,
-                Value::String(s) => has(&s),
-                Value::List(items) if items.iter().any(Value::is_null) => false,
-                Value::List(items) => {
-                    let mut names = items.iter().map(|v| match v {
-                        Value::String(s) => Ok(has(s)),
-                        other => Err(CypherError::TypeMismatch(format!(
-                            "a dynamic label must be a string, got {}",
-                            other.type_name()
-                        ))),
-                    });
-                    if for_types {
-                        names.try_fold(false, |acc, r| r.map(|b| acc || b))?
-                    } else {
-                        names.try_fold(true, |acc, r| r.map(|b| acc && b))?
-                    }
-                }
-                other => {
-                    return Err(CypherError::TypeMismatch(format!(
-                        "a dynamic label must be a string, got {}",
-                        other.type_name()
-                    )));
-                }
-            },
+            // `$(…)` / `$all(…)` needs every listed label or type, so a list
+            // of two types matches no relationship; `$any(…)` needs one.
+            LabelExpr::Dynamic(e) => self.dynamic_labels_match(*e, has, true, row)?,
+            LabelExpr::DynamicAny(e) => self.dynamic_labels_match(*e, has, false, row)?,
             LabelExpr::Or(a, b) => {
                 self.label_expr_matches(a, has, any, for_types, row)?
                     || self.label_expr_matches(b, has, any, for_types, row)?
@@ -144,6 +127,69 @@ impl<'q, A: Access> Executor<'q, A> {
             LabelExpr::Not(a) => !self.label_expr_matches(a, has, any, for_types, row)?,
         })
     }
+
+    /// Whether the labels `expr` evaluates to (a string or a list of them)
+    /// are all (`all`) or any of them present. A `null` label, or a `null`
+    /// in a label list, matches nothing.
+    fn dynamic_labels_match(
+        &self,
+        expr: ExprId,
+        has: &dyn Fn(&str) -> bool,
+        all: bool,
+        row: &Row,
+    ) -> Result<bool> {
+        let not_a_string = |other: &Value| {
+            CypherError::TypeMismatch(format!(
+                "a dynamic label must be a string, got {}",
+                other.type_name()
+            ))
+        };
+        Ok(match self.eval(expr, row)? {
+            Value::Null => false,
+            Value::String(s) => has(&s),
+            Value::List(items) if items.iter().any(Value::is_null) => false,
+            Value::List(items) => {
+                let mut names = items.iter().map(|v| match v {
+                    Value::String(s) => Ok(has(s)),
+                    other => Err(not_a_string(other)),
+                });
+                if all {
+                    names.try_fold(true, |acc, r| r.map(|b| acc && b))?
+                } else {
+                    names.try_fold(false, |acc, r| r.map(|b| acc || b))?
+                }
+            }
+            other => return Err(not_a_string(&other)),
+        })
+    }
+}
+
+/// Rejects pattern features the search does not implement, so that a query
+/// using them fails instead of matching more than it says.
+fn reject_unsupported(pattern: &GraphPattern) -> Result<()> {
+    let feature = if !pattern.quantified.is_empty() {
+        "quantified path patterns"
+    } else if pattern
+        .paths
+        .iter()
+        .any(|p| p.selector != PathSelector::All)
+    {
+        "path selectors (shortestPath, allShortestPaths, ANY, SHORTEST)"
+    } else if pattern
+        .paths
+        .iter()
+        .any(|p| matches!(p.mode, Some(PathMode::Walk | PathMode::Acyclic)))
+    {
+        "path modes WALK and ACYCLIC"
+    } else {
+        return Ok(());
+    };
+    Err(CypherError::Unsupported(feature.into()))
+}
+
+/// The variables a pattern part binds to its whole path.
+fn path_bindings(path: &PathPattern) -> impl Iterator<Item = decypher::hir::BindingId> {
+    path.binding.into_iter().chain(path.subpath_binding)
 }
 
 /// `row` with every variable the pattern would have bound set to `null`, as
@@ -154,7 +200,7 @@ pub(super) fn null_unbound(pattern: &GraphPattern, mut row: Row) -> Row {
         .iter()
         .filter_map(|n| n.binding)
         .chain(pattern.relationships.iter().filter_map(|r| r.binding))
-        .chain(pattern.path_bindings.iter().map(|p| p.binding));
+        .chain(pattern.paths.iter().flat_map(path_bindings));
     for b in bindings {
         row[b.0].get_or_insert(Value::Null);
     }
@@ -502,19 +548,28 @@ impl<A: Access> Search<'_, '_, A> {
         result
     }
 
-    /// Binds path variables, checks `WHERE`, and emits a copy of the row; the
-    /// row is only copied once it matched.
+    /// Binds path variables, checks the inline and clause `WHERE`s, and
+    /// emits a copy of the row; the row is only copied once it matched.
     fn finish(&mut self, row: &mut Row) -> Result<()> {
-        let mut saved = Vec::with_capacity(self.pattern.path_bindings.len());
-        for path in &self.pattern.path_bindings {
-            let value = Some(Value::Path(self.path(path)?));
-            saved.push((
-                path.binding.0,
-                std::mem::replace(&mut row[path.binding.0], value),
-            ));
+        let mut saved = Vec::new();
+        for path in &self.pattern.paths {
+            for binding in path_bindings(path) {
+                let value = Some(Value::Path(self.path(path)?));
+                saved.push((binding.0, std::mem::replace(&mut row[binding.0], value)));
+            }
         }
+        // Inline predicates may name any variable of the pattern, so they
+        // are checked once everything is bound.
+        let pattern = self.pattern;
+        let predicates = pattern
+            .nodes
+            .iter()
+            .filter_map(|n| n.predicate)
+            .chain(pattern.relationships.iter().filter_map(|r| r.predicate))
+            .chain(pattern.predicates.iter().copied())
+            .chain(self.predicates.iter().copied());
         let mut matched = true;
-        for &p in self.predicates {
+        for p in predicates {
             if !self.ex.is_true(p, row)? {
                 matched = false;
                 break;
@@ -529,7 +584,7 @@ impl<A: Access> Search<'_, '_, A> {
         Ok(())
     }
 
-    fn path(&self, binding: &PathBinding) -> Result<Path> {
+    fn path(&self, binding: &PathPattern) -> Result<Path> {
         let graph = self.ex.graph();
         let first = binding
             .nodes

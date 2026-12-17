@@ -13,7 +13,7 @@ exclude = ["tests/tck/", "tests/tck.rs"]
 
 [dependencies]
 petgraph = "0.8"
-decypher = "0.2.0"
+decypher = "0.6.1"
 thiserror = "2"
 
 # openCypher TCK execution suite; see tests/tck/README.md.

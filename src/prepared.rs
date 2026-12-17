@@ -3,11 +3,14 @@
 
 use std::ops::Range;
 
+use decypher::ValueTypes;
 use decypher::ast::clause::Return;
-use decypher::ast::query::{QueryBody, SinglePartBody, SingleQuery, SingleQueryKind};
+use decypher::ast::query::{
+    QueryBody, QueryOption, RegularQuery, SinglePartBody, SingleQuery, SingleQueryKind,
+};
 use decypher::hir::arena::{Id, Interner};
 use decypher::hir::ops::Operation;
-use decypher::hir::{BindingId, HirQuery, LowerConfig};
+use decypher::hir::{BindingId, HirQuery, LowerConfig, Signature};
 
 use crate::error::CypherError;
 use crate::exec::functions::Function;
@@ -97,6 +100,9 @@ impl Unit {
         parts: Range<usize>,
         sq: &SingleQuery,
     ) -> Result<Branch, CypherError> {
+        if matches!(sq.kind, SingleQueryKind::Block(_)) {
+            return Err(CypherError::Unsupported("braced queries { … }".into()));
+        }
         // The executor slices the parts by this range, so it must be valid.
         if parts.start >= parts.end || parts.end > self.hir.parts.len() {
             return Err(mismatch());
@@ -128,12 +134,19 @@ impl Query {
     /// Parses and analyzes `text`.
     pub fn new(text: &str) -> Result<Self, CypherError> {
         let cst = decypher::parse_cst(text);
-        let tree = cst.tree.clone();
         let ast = decypher::parse(cst).map_err(|e| CypherError::ParseError(e.to_string()))?;
-        reject_dropped_syntax(&tree)?;
 
         let mut catalog = decypher::hir::Catalog::default();
         catalog.set_strict(true);
+        // Not in Neo4j 5's catalog, which decypher follows, but supported here.
+        catalog
+            .register_aggregate("var")
+            .register_aggregate("varP")
+            .register_function(
+                "length",
+                Signature::new(&[ValueTypes::PATH | ValueTypes::STRING | ValueTypes::LIST])
+                    .returns(ValueTypes::INTEGER),
+            );
         let config = LowerConfig { catalog };
         let hir = decypher::hir::lower::lower(&ast, &config)
             .map_err(|d| CypherError::InvalidQuery(d.to_string()))?;
@@ -141,19 +154,34 @@ impl Query {
         let mut units = vec![Unit::new(hir)?];
         let mut statements = Vec::new();
         let mut next_part = 0;
-        for body in &ast.statements {
-            let (single, unions) = match body {
+        for statement in &ast.statements {
+            // `EXPLAIN` must not run the query, and `PROFILE` would need a plan.
+            if statement
+                .options
+                .iter()
+                .any(|o| matches!(o, QueryOption::Explain | QueryOption::Profile))
+            {
+                return Err(CypherError::Unsupported("EXPLAIN and PROFILE".into()));
+            }
+            let (single, unions) = match &statement.body {
                 QueryBody::SingleQuery(sq) => (sq, &[][..]),
-                QueryBody::Regular(rq) => (&rq.single_query, &rq.unions[..]),
+                QueryBody::Composite(ns) => match &ns.parts[..] {
+                    [RegularQuery::Union(u)] => (&u.single_query, &u.unions[..]),
+                    // Lowering already rejects `WHEN` and local definitions.
+                    _ => return Err(CypherError::Unsupported("NEXT and WHEN".into())),
+                },
                 QueryBody::Standalone(_) => {
                     return Err(CypherError::Unsupported("procedure calls".into()));
                 }
+                QueryBody::Show(_) => return Err(CypherError::Unsupported("SHOW commands".into())),
                 _ => return Err(CypherError::Unsupported("schema and admin commands".into())),
             };
             if unions.is_empty() {
                 let count = match &single.kind {
                     SingleQueryKind::SinglePart(_) => 1,
                     SingleQueryKind::MultiPart(mp) => mp.parts.len() + 1,
+                    // Rejected by `Unit::branch`.
+                    SingleQueryKind::Block(_) => 1,
                 };
                 let parts = next_part..next_part + count;
                 next_part += count;
@@ -231,28 +259,6 @@ impl std::str::FromStr for Query {
     }
 }
 
-/// Rejects pattern syntax that decypher parses but drops when lowering to
-/// its IR: running such a query would silently match more than it says.
-fn reject_dropped_syntax(tree: &decypher::syntax::SyntaxNode) -> Result<(), CypherError> {
-    use decypher::syntax::SyntaxKind as K;
-    for node in tree.descendants() {
-        let parent = node.parent().map(|p| p.kind());
-        let feature = match node.kind() {
-            K::QUANTIFIED_PATH_PATTERN => "quantified path patterns",
-            K::WHERE_CLAUSE if matches!(parent, Some(K::NODE_PATTERN | K::RELATIONSHIP_DETAIL)) => {
-                "WHERE inside a node or relationship pattern"
-            }
-            // The wrapper name is the only identifier directly in a pattern part.
-            K::PATTERN_PART if node.children_with_tokens().any(|e| e.kind() == K::IDENT) => {
-                "shortestPath / allShortestPaths"
-            }
-            _ => continue,
-        };
-        return Err(CypherError::Unsupported(feature.into()));
-    }
-    Ok(())
-}
-
 fn mutates(op: &Operation) -> bool {
     match op {
         Operation::Create(_)
@@ -281,10 +287,10 @@ fn final_return(sq: &SingleQuery) -> Option<&Return> {
     let body = match &sq.kind {
         SingleQueryKind::SinglePart(sp) => &sp.body,
         SingleQueryKind::MultiPart(mp) => &mp.final_part.body,
+        SingleQueryKind::Block(_) => return None,
     };
     match body {
         SinglePartBody::Return(r) => Some(r),
-        SinglePartBody::Updating { return_clause, .. } => return_clause.as_ref(),
         _ => None,
     }
 }

@@ -14,7 +14,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashSet};
 
 use decypher::hir::ExprId;
-use decypher::hir::ops::{Operation, ProjectOp, SortDirection};
+use decypher::hir::ops::{MatchMode, MatchOp, Operation, ProjectOp, SortDirection};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
@@ -150,6 +150,7 @@ impl<'q, A: Access> Executor<'q, A> {
     fn op(&mut self, op: &'q Operation, rows: Vec<Row>) -> Result<Vec<Row>> {
         match op {
             Operation::Match(m) => {
+                reject_match_mode(m)?;
                 let mut out = Vec::new();
                 for row in &rows {
                     out.extend(self.match_pattern(&m.pattern, row, &m.predicates, None)?);
@@ -157,6 +158,7 @@ impl<'q, A: Access> Executor<'q, A> {
                 Ok(out)
             }
             Operation::OptionalMatch(m) => {
+                reject_match_mode(m)?;
                 let mut out = Vec::new();
                 for row in rows {
                     let matches = self.match_pattern(&m.pattern, &row, &m.predicates, None)?;
@@ -290,6 +292,7 @@ impl<'q, A: Access> Executor<'q, A> {
             Operation::CallProcedure(_) => Err(CypherError::Unsupported("procedure calls".into())),
             Operation::LoadCsv(_) => Err(CypherError::Unsupported("LOAD CSV".into())),
             Operation::Union(_) => Err(CypherError::Unsupported("nested UNION".into())),
+            Operation::Show(_) => Err(CypherError::Unsupported("SHOW commands".into())),
         }
     }
 
@@ -516,4 +519,14 @@ impl Ord for Ordered {
 fn dedup<T>(rows: &mut Vec<T>, key: impl Fn(&T) -> Vec<Value>) {
     let mut seen = std::collections::BTreeSet::new();
     rows.retain(|row| seen.insert(Ordered(key(row))));
+}
+
+/// Rejects `MATCH REPEATABLE ELEMENTS`: the search binds each relationship
+/// at most once, so it would return fewer rows than the query asks for.
+fn reject_match_mode(m: &MatchOp) -> Result<()> {
+    if m.mode == MatchMode::DifferentRelationships {
+        Ok(())
+    } else {
+        Err(CypherError::Unsupported("MATCH REPEATABLE ELEMENTS".into()))
+    }
 }
