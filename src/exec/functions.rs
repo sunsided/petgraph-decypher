@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::Ordered;
 use crate::error::CypherError;
-use crate::value::{Value, format_float};
+use crate::value::{Value, float_from_int, float_from_len, format_float, int_from_len};
 
 /// A function the engine implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -386,7 +386,11 @@ fn arity(function: &str, args: &[Value], n: usize) -> Result<(), CypherError> {
 fn to_i64(x: f64) -> Option<i64> {
     const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
     let t = x.trunc();
-    (-TWO_POW_63..TWO_POW_63).contains(&t).then_some(t as i64)
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "t is integral and in -2^63..2^63, checked first, so it converts to i64 exactly"
+    )]
+    (-TWO_POW_63..TWO_POW_63).contains(&t).then(|| t as i64)
 }
 
 /// Parses a float like Java's `Double.parseDouble`, which Neo4j uses: Rust
@@ -646,7 +650,7 @@ fn round_decimal(x: f64, precision: i64, mode: RoundingMode) -> f64 {
         .collect();
     // How many digits have a place value of at least 10^-precision.
     let keep = exp.saturating_add(precision).saturating_add(1);
-    if keep >= digits.len() as i64 {
+    if keep >= int_from_len(digits.len()) {
         return x;
     }
     let (kept, dropped) = digits.split_at(usize::try_from(keep).unwrap_or(0));
@@ -700,8 +704,8 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             arity(name, &args, 1)?;
             match &args[0] {
                 Value::Null => Ok(Value::Null),
-                Value::List(l) => Ok(Value::Integer(l.len() as i64)),
-                Value::String(s) => Ok(Value::Integer(s.chars().count() as i64)),
+                Value::List(l) => Ok(Value::Integer(int_from_len(l.len()))),
+                Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
                 v => Err(type_error("size", v)),
             }
         }
@@ -813,7 +817,7 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
         S::ToFloat => {
             arity(name, &args, 1)?;
             Ok(match &args[0] {
-                Value::Integer(i) => Value::Float(*i as f64),
+                Value::Integer(i) => Value::Float(float_from_int(*i)),
                 Value::Float(x) => Value::Float(*x),
                 Value::String(s) => parse_float(s.trim()).map_or(Value::Null, Value::Float),
                 Value::Null => Value::Null,
@@ -862,9 +866,12 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
                     "substring() expects non-negative start and length".into(),
                 ));
             }
-            let chars = s.chars().skip(start as usize);
+            // Saturates: a start or length beyond usize::MAX passes the end
+            // of any string.
+            let saturate = |n: i64| usize::try_from(n).unwrap_or(usize::MAX);
+            let chars = s.chars().skip(saturate(start));
             Ok(Value::String(match len {
-                Some(l) => chars.take(l as usize).collect(),
+                Some(l) => chars.take(saturate(l)).collect(),
                 None => chars.collect(),
             }))
         }
@@ -1016,7 +1023,7 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             arity(name, &args, 1)?;
             match &args[0] {
                 Value::Null => Ok(Value::Null),
-                Value::String(s) => Ok(Value::Integer(s.chars().count() as i64)),
+                Value::String(s) => Ok(Value::Integer(int_from_len(s.chars().count()))),
                 v => Err(type_error(name, v)),
             }
         }
@@ -1072,9 +1079,14 @@ fn random_u64() -> u64 {
 
 /// A uniform float in `[0, 1)`.
 fn rand() -> Result<Value, CypherError> {
-    Ok(Value::Float(
-        (random_u64() >> 11) as f64 / (1u64 << 53) as f64,
-    ))
+    /// 2^53, the number of distinct 53-bit values.
+    const SCALE: f64 = 9_007_199_254_740_992.0;
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "a 53-bit integer is exact in f64"
+    )]
+    let bits = (random_u64() >> 11) as f64;
+    Ok(Value::Float(bits / SCALE))
 }
 
 /// A random (version 4) UUID, lowercase and hyphenated. Random enough to be
@@ -1196,7 +1208,7 @@ impl Accumulator {
                 if xs.is_empty() {
                     Value::Null
                 } else {
-                    Value::Float(xs.iter().sum::<f64>() / xs.len() as f64)
+                    Value::Float(xs.iter().sum::<f64>() / float_from_len(xs.len()))
                 }
             }
             A::StDev | A::StDevP | A::Var | A::VarP => {
@@ -1204,7 +1216,7 @@ impl Accumulator {
                 if xs.is_empty() {
                     return Ok(Value::Null);
                 }
-                let n = xs.len() as f64;
+                let n = float_from_len(xs.len());
                 // Sample statistics divide by n - 1, population ones by n.
                 let denominator = if matches!(self.function, A::StDev | A::Var) {
                     n - 1.0
@@ -1243,13 +1255,14 @@ impl Accumulator {
                     }
                     let mut values = self.values;
                     values.sort_by(Value::order);
-                    let idx = ((p * values.len() as f64).ceil() as usize).saturating_sub(1);
+                    let idx =
+                        rank_index((p * float_from_len(values.len())).ceil()).saturating_sub(1);
                     values.swap_remove(idx.min(values.len() - 1))
                 } else {
                     let mut xs = numbers("percentile")?;
                     xs.sort_by(f64::total_cmp);
-                    let rank = p * (xs.len() - 1) as f64;
-                    let (lo, hi) = (rank.floor() as usize, rank.ceil() as usize);
+                    let rank = p * float_from_len(xs.len() - 1);
+                    let (lo, hi) = (rank_index(rank.floor()), rank_index(rank.ceil()));
                     if lo == hi {
                         // An exact rank returns that input as it is, an integer
                         // staying an integer, as Neo4j does.
@@ -1257,10 +1270,23 @@ impl Accumulator {
                         values.sort_by(Value::order);
                         values.swap_remove(lo)
                     } else {
-                        Value::Float(xs[lo] + (xs[hi] - xs[lo]) * (rank - lo as f64))
+                        Value::Float(xs[lo] + (xs[hi] - xs[lo]) * (rank - float_from_len(lo)))
                     }
                 }
             }
         })
     }
+}
+
+/// Converts a whole, non-negative percentile rank to an index.
+///
+/// `rank` is `p * len` or `p * (len - 1)` rounded, with `p` in `0.0..=1.0`, so
+/// it lies in `0..=len`.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "rank is whole and in 0..=len, below 2^53, checked by the range of p, so the cast is exact"
+)]
+fn rank_index(rank: f64) -> usize {
+    rank as usize
 }

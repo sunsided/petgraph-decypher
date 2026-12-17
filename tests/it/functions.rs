@@ -218,10 +218,13 @@ fn random_uuids_are_version_4_and_differ() {
 
 #[test]
 fn timestamp_is_fixed_for_the_whole_query() {
-    let before = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64;
+    let before = i64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
     let g = Graph::<NodeData, EdgeData>::new();
     let r = g
         .cypher("UNWIND range(1, 2000) AS i RETURN count(DISTINCT timestamp()) AS n, max(timestamp()) AS t")

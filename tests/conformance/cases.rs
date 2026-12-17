@@ -129,13 +129,13 @@ pub fn combinations(args: &[&[&'static str]]) -> Vec<Vec<&'static str>> {
                 !values.is_empty() && values.len() <= 64,
                 "an argument needs 1 to 64 candidate values"
             );
-            model.add_var(u64::range(values.len() as u32))
+            model.add_var(u64::range(candidates(values.len())))
         })
         .collect();
     for i in 0..args.len() {
         for j in i + 1..args.len() {
-            let allowed = (0..args[i].len() as u32)
-                .flat_map(|a| (0..args[j].len() as u32).map(move |b| [a, b]))
+            let allowed = (0..candidates(args[i].len()))
+                .flat_map(|a| (0..candidates(args[j].len())).map(move |b| [a, b]))
                 .filter(|&[a, b]| {
                     !(args[i][a as usize] == pool::NULL && args[j][b as usize] == pool::NULL)
                 });
@@ -201,4 +201,13 @@ fn combinations_allow_at_most_one_null() {
     assert!(uses_graph("labels(n)"));
     assert!(!uses_graph("toUpper('n')"));
     assert!(!uses_graph("size(nodes)"));
+}
+
+/// The number of candidate values of one argument, as the solver's `u32`.
+///
+/// # Panics
+///
+/// If `n` exceeds `u32::MAX`; the model asserts at most 64 candidates.
+fn candidates(n: usize) -> u32 {
+    u32::try_from(n).expect("at most 64 candidate values")
 }

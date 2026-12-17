@@ -570,8 +570,9 @@ impl<A: Access> Search<'_, '_, A> {
                     end_pi,
                     from_left,
                     dirs,
-                    min: min.unwrap_or(1) as usize,
-                    max: max.map(|m| m as usize),
+                    // Saturates: no path is longer than usize::MAX.
+                    min: usize::try_from(min.unwrap_or(1)).unwrap_or(usize::MAX),
+                    max: max.map(|m| usize::try_from(m).unwrap_or(usize::MAX)),
                 };
                 match bound_edge {
                     Some(bound) => self.follow(leg, start, bound, row),

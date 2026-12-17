@@ -98,7 +98,7 @@ fn value() -> impl Strategy<Value = Value> {
         // Numbers close to each other and to 2^53, where integers and floats
         // stop converting exactly.
         (-3_i64..3).prop_map(|i| Value::from((1_i64 << 53) + i)),
-        (-3_i64..3).prop_map(|i| Value::from(((1_i64 << 53) + i) as f64)),
+        (-3_i64..3).prop_map(|i| Value::from(rounded((1_i64 << 53) + i))),
         "[a-c]{0,2}".prop_map(Value::from),
         (0_usize..3).prop_map(|i| Value::Node(NodeIndex::new(i))),
         (0_usize..3).prop_map(|i| Value::Relationship(EdgeIndex::new(i))),
@@ -157,4 +157,14 @@ proptest! {
             prop_assert!(a.equivalent(&b));
         }
     }
+}
+
+/// `i` rounded to the nearest float: near 2^53 the conversion is inexact on
+/// purpose, to test integer and float comparisons there.
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "the test wants the rounding of integers near 2^53"
+)]
+fn rounded(i: i64) -> f64 {
+    i as f64
 }

@@ -338,7 +338,7 @@ impl State {
             return fail("no query was executed");
         };
         let after = self.engine.snapshot();
-        let count = |a: usize| a as i64;
+        let count = |a: usize| i64::try_from(a).expect("a count fits in i64");
         let actual = [
             (
                 "+nodes",

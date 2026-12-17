@@ -14,7 +14,7 @@ use super::{Access, Executor, Result, Row, bound};
 use crate::element::{CypherEdge, CypherNode};
 use crate::error::CypherError;
 use crate::graph::CypherGraph;
-use crate::value::{Properties, Value, format_float};
+use crate::value::{Properties, Value, format_float, int_from_len};
 
 /// The [`CypherError::TypeMismatch`] for an operator or function (`what`)
 /// that gets a value of the wrong type.
@@ -213,8 +213,8 @@ fn float_op(a: &Value, b: &Value, op: &str, f: impl Fn(f64, f64) -> f64) -> Resu
 
 /// A list index, counting from the end when negative.
 fn list_index(len: usize, i: i64) -> Option<usize> {
-    let i = if i < 0 { len as i64 + i } else { i };
-    (0..len as i64).contains(&i).then_some(i as usize)
+    let from_start = if i < 0 { int_from_len(len) + i } else { i };
+    usize::try_from(from_start).ok().filter(|&i| i < len)
 }
 
 impl<A: Access> Executor<'_, A> {
@@ -454,7 +454,7 @@ impl<A: Access> Executor<'_, A> {
                     Value::List(items) => items,
                     other => return Err(type_error("list slice", &other)),
                 };
-                let len = items.len() as i64;
+                let len = int_from_len(items.len());
                 let bound = |e: &Option<ExprId>, default: i64| -> Result<Option<i64>> {
                     match e {
                         None => Ok(Some(default)),
@@ -471,7 +471,8 @@ impl<A: Access> Executor<'_, A> {
                     return Ok(Value::Null);
                 };
                 Ok(Value::List(if from < to {
-                    items[from as usize..to as usize].to_vec()
+                    let index = |i: i64| usize::try_from(i).expect("bound is clamped to 0..=len");
+                    items[index(from)..index(to)].to_vec()
                 } else {
                     Vec::new()
                 }))
@@ -751,8 +752,8 @@ impl<A: Access> Executor<'_, A> {
         let graph = self.graph();
         Ok(match (f, arg) {
             (_, Value::Null) => Value::Null,
-            (Scalar::Id, Value::Node(n)) => Value::Integer(n.index() as i64),
-            (Scalar::Id, Value::Relationship(e)) => Value::Integer(e.index() as i64),
+            (Scalar::Id, Value::Node(n)) => Value::Integer(int_from_len(n.index())),
+            (Scalar::Id, Value::Relationship(e)) => Value::Integer(int_from_len(e.index())),
             (Scalar::Labels, Value::Node(n)) => Value::List(
                 graph
                     .node(n)
@@ -792,7 +793,7 @@ impl<A: Access> Executor<'_, A> {
                     .map(Value::Relationship)
                     .collect(),
             ),
-            (Scalar::Length, Value::Path(p)) => Value::Integer(p.relationships.len() as i64),
+            (Scalar::Length, Value::Path(p)) => Value::Integer(int_from_len(p.relationships.len())),
             (Scalar::Length, v @ (Value::String(_) | Value::List(_))) => {
                 functions::call(Scalar::Size, vec![v])?
             }
