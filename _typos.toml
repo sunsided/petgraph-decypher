@@ -1,0 +1,24 @@
+# https://github.com/crate-ci/typos/blob/master/docs/reference.md
+[files]
+extend-exclude = [
+  "*.lock",
+  "fuzz/corpus/**",
+  "fuzz/artifacts/**",
+  "**/proptest-regressions/**",
+  "LICENSES/**",
+  "LICENSE-*",
+  # Vendored openCypher TCK scenarios: upstream text, kept verbatim.
+  "tests/tck/features/**",
+  # Results recorded from Neo4j (truncated strings, error texts), kept verbatim.
+  "tests/conformance/features/**",
+  "tests/conformance/known_failures.txt",
+]
+
+[default.extend-words]
+# Project-specific words typos flags wrongly, e.g. `ser = "ser"`. Keep each entry justified.
+# The Cypher front-end crate this project is built on.
+decypher = "decypher"
+# A base64 test vector ("fo" encodes to "Zm8=") in tests/conformance_record.rs.
+fo = "fo"
+
+[default.extend-identifiers]

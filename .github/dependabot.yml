@@ -1,35 +1,41 @@
+# One block per ecosystem; within each, majors and minor/patch updates are separate groups, so a
+# breaking upgrade never hides inside a routine bump. Commit subjects get an ecosystem prefix
+# ("Cargo: Bump ...") instead of Conventional Commits prefixes (no "deps:", "chore:").
+# cooldown follows zizmor's dependabot-cooldown recommendation (7 days).
 version: 2
 updates:
-  - package-ecosystem: "cargo"
-    directory: "/"
+  - package-ecosystem: cargo
+    directories: ["/"]
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: weekly
+      day: monday
       time: "04:00"
-      timezone: "Etc/UTC"
+      timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: Cargo
     groups:
-      cargo-minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
       cargo-major:
-        update-types:
-          - "major"
+        update-types: [major]
+      cargo-minor-and-patch:
+        update-types: [minor, patch]
 
-  - package-ecosystem: "github-actions"
-    directory: "/"
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-      day: "monday"
+      interval: weekly
+      day: monday
       time: "04:15"
-      timezone: "Etc/UTC"
+      timezone: Etc/UTC
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    commit-message:
+      prefix: Actions
     groups:
-      actions-minor-and-patch:
-        update-types:
-          - "minor"
-          - "patch"
       actions-major:
-        update-types:
-          - "major"
+        update-types: [major]
+      actions-minor-and-patch:
+        update-types: [minor, patch]
