@@ -171,3 +171,10 @@ aggregation and mutation queries against it.
 
 Licensed under either of [EUPL-1.2](LICENSE-EUPL), [MIT](LICENSE-MIT) or
 [Apache-2.0](LICENSE-APACHE) at your option.
+
+The code in `examples/` is public domain ([CC0-1.0](LICENSES/CC0-1.0.txt)): copy it into
+anything. The vendored openCypher TCK in `tests/tck/` keeps its Apache-2.0 license.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for
+inclusion in this work by you shall be licensed as above, without any additional terms or
+conditions.

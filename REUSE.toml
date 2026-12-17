@@ -1,0 +1,22 @@
+version = 1
+
+# Default: everything under the project license expression.
+[[annotations]]
+path = "**"
+precedence = "aggregate"
+SPDX-FileCopyrightText = ["2022 Austin Poor", "2026 Markus Mayer"]
+SPDX-License-Identifier = "EUPL-1.2 OR MIT OR Apache-2.0"
+
+# Examples are public domain so readers can copy them freely.
+[[annotations]]
+path = "examples/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Markus Mayer"
+SPDX-License-Identifier = "CC0-1.0"
+
+# The openCypher TCK, vendored unmodified (tests/tck/UPSTREAM.toml).
+[[annotations]]
+path = ["tests/tck/features/**", "tests/tck/graphs/**", "tests/tck/LICENSE", "tests/tck/NOTICE"]
+precedence = "override"
+SPDX-FileCopyrightText = "Neo4j Sweden AB <https://neo4j.com>"
+SPDX-License-Identifier = "Apache-2.0"
