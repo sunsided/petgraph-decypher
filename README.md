@@ -151,6 +151,7 @@ and updates) to mutate them. See `CustomNode` / `CustomEdge` in
 ### Node and edge data
 
 ```rust
+# use petgraph_decypher::Properties;
 pub struct NodeData {
     pub variable:   Option<String>, // the CREATE pattern variable, if any
     pub labels:     Vec<String>,

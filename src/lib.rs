@@ -26,6 +26,21 @@
 //!
 //! Use [`Query`] to parse a query once and run it many times.
 //!
+//! # How a query runs
+//!
+//! ```mermaid
+//! flowchart LR
+//!     text[query text] -->|decypher: parse, analyze| hir[HIR]
+//!     hir -->|Query::new: resolve names and functions| query[Query]
+//!     query -->|execute / execute_mut| ops[operations over rows]
+//!     ops -->|success: apply DELETEs| result[QueryResult]
+//!     ops -->|error: undo every change| err[CypherError]
+//! ```
+//!
+//! Each clause maps the current rows to new ones. Updates change the graph
+//! at once and log how to undo them; deletions wait until the query has
+//! finished, so indices stay valid while it runs.
+//!
 //! # Graph types and deletion
 //!
 //! `DELETE` takes effect when the query finishes. On a [`petgraph::Graph`],
@@ -63,6 +78,11 @@ pub use prepared::Query;
 pub use result::{QueryResult, Row};
 pub use selection::{Selection, Subgraph};
 pub use value::{Path, Properties, Value};
+
+/// Doctests for the code examples in README.md (not part of the API).
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+mod readme_doctests {}
 
 use petgraph::Graph;
 
