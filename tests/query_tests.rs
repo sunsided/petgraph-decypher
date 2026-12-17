@@ -1098,10 +1098,11 @@ fn query_mut_merge_on_match() {
 
 #[test]
 fn query_mut_failure_rolls_back_all_changes() {
-    let mut g = build_graph_from_cypher("CREATE (:A {k: 1, keep: 'x'})-[:R]->(:B)").unwrap();
+    let mut g = build_graph_from_cypher("CREATE (:A:L {k: 1, keep: 'x'})-[:R]->(:B)").unwrap();
     let before = format!("{g:?}");
     for query in [
         "CREATE (:C) RETURN 1 / 0",
+        "MATCH (a:A) REMOVE a:A RETURN 1 / 0",
         "MATCH (a:A) SET a.k = 2, a:Extra REMOVE a.keep CREATE (a)-[:S]->(:D) RETURN 1 / 0",
         "MATCH (a:A) SET a = {k: [1, {nested: 1}]}",
         "MATCH (a:A) DETACH DELETE a WITH 1 AS one RETURN 1 / 0",
@@ -1465,4 +1466,143 @@ fn set_and_remove_dynamic_labels_and_keys() {
         ))
     );
     assert_eq!(row.get("k"), Some(&Value::List(vec![Value::from("b")])));
+}
+
+/// A property map can read a node that the same pattern binds earlier, in a
+/// node, a relationship and a variable-length relationship.
+#[test]
+fn query_property_map_reads_earlier_pattern_node() {
+    let g = build_graph_from_cypher(
+        "CREATE (:A {id: 1})-[:R {w: 1}]->(:B {id: 1}), \
+                (:A {id: 2})-[:R {w: 3}]->(:B {id: 3}), (:B {id: 2})",
+    )
+    .unwrap();
+    for (query, expected) in [
+        ("MATCH (a:A), (b:B {id: a.id}) RETURN count(*) AS c", 2),
+        ("MATCH (a:A)-[:R]->(b {id: a.id}) RETURN count(*) AS c", 1),
+        ("MATCH (a:A)-[r:R {w: a.id}]->(b) RETURN count(*) AS c", 1),
+        (
+            "MATCH (a:A)-[:R*1..1 {w: a.id}]->(b) RETURN count(*) AS c",
+            1,
+        ),
+        (
+            "MATCH (a:A {id: -(-3) - toInteger('1')}) RETURN count(*) AS c",
+            1,
+        ),
+    ] {
+        let r = g.cypher(query).unwrap();
+        assert_eq!(column(&r, "c"), [Value::from(expected)], "{query}");
+    }
+
+    // A map that reads no pattern variable is evaluated before the search,
+    // so its errors surface even when no node can match.
+    assert_eq!(
+        g.cypher("MATCH (n:Missing {id: 1 / 0}) RETURN n").err(),
+        Some(CypherError::DivisionByZero)
+    );
+}
+
+/// `MERGE` can read a node that its own pattern binds earlier, and it
+/// matches the created pattern on the next run.
+#[test]
+fn query_mut_merge_property_map_reads_earlier_pattern_node() {
+    let mut g = Graph::<NodeData, EdgeData>::new();
+    for _ in 0..2 {
+        g.cypher_mut("MERGE (a:N {id: 7})-[:S]->(c:C {id: a.id})")
+            .unwrap();
+    }
+
+    assert_eq!((g.node_count(), g.edge_count()), (2, 1));
+}
+
+/// A deciding left side of `AND` / `OR` skips the right side, so a guard
+/// against division by zero works.
+#[test]
+fn query_and_or_skip_the_right_side() {
+    let g = build_graph_from_cypher("CREATE (:X {d: 0}), (:X {d: 5})").unwrap();
+    let r = g
+        .cypher("MATCH (n:X) WHERE n.d <> 0 AND 10 / n.d > 1 RETURN n.d AS d")
+        .unwrap();
+    assert_eq!(column(&r, "d"), [Value::from(5)]);
+
+    let r = g
+        .cypher("MATCH (n:X) WHERE n.d = 0 OR 10 / n.d > 1 RETURN n.d AS d ORDER BY d")
+        .unwrap();
+    assert_eq!(column(&r, "d"), [Value::from(0), Value::from(5)]);
+}
+
+/// A variable-length match along a long chain does not overflow the stack of
+/// a thread with the default 2 MiB stack.
+#[test]
+fn query_long_variable_length_match_does_not_overflow_the_stack() {
+    const CHAIN: usize = 50_000;
+    let search = move || {
+        let mut g = Graph::<NodeData, EdgeData>::new();
+        let mut prev = g.add_node(NodeData {
+            labels: vec!["Start".into()],
+            ..NodeData::default()
+        });
+        for _ in 0..CHAIN {
+            let next = g.add_node(NodeData::default());
+            g.add_edge(
+                prev,
+                next,
+                EdgeData {
+                    rel_type: "R".into(),
+                    ..EdgeData::default()
+                },
+            );
+            prev = next;
+        }
+
+        g.cypher(&format!(
+            "MATCH (:Start)-[*{CHAIN}..]->(b) RETURN count(b) AS c"
+        ))
+    };
+    let handle = std::thread::Builder::new()
+        .stack_size(2 << 20)
+        .spawn(search)
+        .unwrap();
+    let r = handle.join().unwrap().unwrap();
+
+    assert_eq!(column(&r, "c"), [Value::from(1)]);
+}
+
+/// `LIMIT` stops the match early: rows after the limit are never projected.
+/// `SKIP` counts towards the rows the match must find, across input rows.
+#[test]
+fn query_limit_stops_the_match_early() {
+    let g = build_graph_from_cypher("CREATE (:N {id: 1}), (:N {id: 2}), (:N {id: 3})").unwrap();
+    // The row with id 2 would divide by zero if it were projected.
+    let r = g
+        .cypher("MATCH (n:N) RETURN 1 / (n.id - 2) AS x LIMIT 1")
+        .unwrap();
+    assert_eq!(column(&r, "x"), [Value::from(-1)]);
+
+    let r = g
+        .cypher("UNWIND [1, 2] AS i MATCH (n:N) RETURN i, n.id AS id SKIP 2 LIMIT 3")
+        .unwrap();
+    assert_eq!(
+        column(&r, "i"),
+        [Value::from(1), Value::from(2), Value::from(2)]
+    );
+    assert_eq!(
+        column(&r, "id"),
+        [Value::from(3), Value::from(1), Value::from(2)]
+    );
+}
+
+/// `UNWIND` of a collected list shares the list between its rows. A copy per
+/// row would need about 13 GB here.
+#[test]
+fn query_unwind_of_a_collected_list_shares_the_list() {
+    let g = Graph::<NodeData, EdgeData>::new();
+    let r = g
+        .cypher(
+            "UNWIND range(1, 20000) AS i WITH collect(i) AS xs \
+             UNWIND xs AS x RETURN count(x) AS c",
+        )
+        .unwrap();
+
+    assert_eq!(column(&r, "c"), [Value::from(20_000)]);
 }

@@ -268,12 +268,8 @@ impl fmt::Display for Value {
             Value::Null => write!(f, "null"),
             Value::Boolean(b) => write!(f, "{b}"),
             Value::Integer(i) => write!(f, "{i}"),
-            Value::Float(x) if x.is_nan() => write!(f, "NaN"),
-            Value::Float(x) if x.is_infinite() => {
-                write!(f, "{}", if *x > 0.0 { "Infinity" } else { "-Infinity" })
-            }
-            Value::Float(x) => write!(f, "{x:?}"),
-            Value::String(s) => write!(f, "'{}'", s.replace('\\', "\\\\").replace('\'', "\\'")),
+            Value::Float(x) => f.write_str(&format_float(*x)),
+            Value::String(s) => write_string_literal(s, f),
             Value::List(items) => {
                 write!(f, "[")?;
                 for (i, item) in items.iter().enumerate() {
@@ -299,6 +295,39 @@ impl fmt::Display for Value {
             Value::Path(p) => write!(f, "Path({:?}, {:?})", p.nodes, p.relationships),
         }
     }
+}
+
+/// Renders a float the way `toString` does: always with a fractional part
+/// or an exponent, and `NaN`, `Infinity` or `-Infinity` for the special
+/// values.
+pub(crate) fn format_float(x: f64) -> String {
+    if x.is_nan() {
+        "NaN".into()
+    } else if x.is_infinite() {
+        if x > 0.0 { "Infinity" } else { "-Infinity" }.into()
+    } else {
+        format!("{x:?}")
+    }
+}
+
+/// Writes `s` as a single-quoted Cypher string literal. Cypher string
+/// literals cannot hold raw line breaks or other control characters, so
+/// they are escaped, and the result reads back as `s`.
+fn write_string_literal(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    out.write_char('\'')?;
+    for c in s.chars() {
+        match c {
+            '\\' => out.write_str("\\\\")?,
+            '\'' => out.write_str("\\'")?,
+            '\n' => out.write_str("\\n")?,
+            '\r' => out.write_str("\\r")?,
+            '\t' => out.write_str("\\t")?,
+            c if c.is_control() => write!(out, "\\U{:08X}", u32::from(c))?,
+            c => out.write_char(c)?,
+        }
+    }
+
+    out.write_char('\'')
 }
 
 impl From<bool> for Value {
@@ -410,5 +439,17 @@ mod tests {
         assert!(Value::Null.equivalent(&Value::Null));
         assert!(Value::from(1).equivalent(&Value::from(1.0)));
         assert!(!Value::from(1).equivalent(&Value::from(2)));
+    }
+
+    /// `Display` writes strings and floats as Cypher literals that read back.
+    #[test]
+    fn display_writes_cypher_literals() {
+        assert_eq!(
+            Value::from("it's\na\\b\u{1}").to_string(),
+            "'it\\'s\\na\\\\b\\U00000001'"
+        );
+        assert_eq!(Value::from(1.0).to_string(), "1.0");
+        assert_eq!(Value::from(f64::NAN).to_string(), "NaN");
+        assert_eq!(Value::from(f64::NEG_INFINITY).to_string(), "-Infinity");
     }
 }

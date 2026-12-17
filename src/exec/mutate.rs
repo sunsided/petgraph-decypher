@@ -1,11 +1,13 @@
 //! Graph access for the executor, and the updating clauses.
 
+use std::rc::Rc;
+
 use decypher::hir::ops::{MergeOp, RemoveItem, SetItem};
 use decypher::hir::pattern::LabelExpr;
 use decypher::hir::{ExprKind, GraphPattern, RelationshipDirection};
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
-use super::{Executor, Result, Row};
+use super::{Executor, Result, Row, bound};
 use crate::element::{CypherEdge, CypherEdgeMut, CypherNode, CypherNodeMut};
 use crate::error::CypherError;
 use crate::graph::{CypherGraph, CypherGraphMut};
@@ -73,7 +75,8 @@ enum Undo {
     Edge(EdgeIndex),
     Property(Element, String, Option<Value>),
     Properties(Element, Properties),
-    Label(NodeIndex, String, bool),
+    /// The labels of a node before a label change, in their order.
+    Labels(NodeIndex, Vec<String>),
 }
 
 fn read_only<T>() -> Result<T> {
@@ -176,6 +179,26 @@ impl<G: CypherGraphMut> ReadWrite<'_, G> {
         Ok(())
     }
 
+    /// The labels of `node`, in their order.
+    fn labels_of(&self, node: NodeIndex) -> Result<Vec<String>> {
+        let weight = self.graph.node(node).ok_or(missing(Element::Node(node)))?;
+        Ok(weight.labels().map(str::to_owned).collect())
+    }
+
+    /// Gives `node` exactly `labels`, in their order: [`CypherNodeMut`] only
+    /// appends labels, so all current labels are removed first.
+    fn restore_labels(&mut self, node: NodeIndex, labels: &[String]) -> Result<()> {
+        for label in self.labels_of(node)? {
+            self.write_label(node, &label, false)?;
+        }
+
+        for label in labels {
+            self.write_label(node, label, true)?;
+        }
+
+        Ok(())
+    }
+
     fn write_clear(&mut self, element: Element) -> Result<()> {
         match element {
             Element::Node(n) => self
@@ -245,13 +268,9 @@ impl<G: CypherGraphMut> Access for ReadWrite<'_, G> {
     }
 
     fn set_label(&mut self, node: NodeIndex, label: &str, present: bool) -> Result<()> {
-        let had = self
-            .graph
-            .node(node)
-            .ok_or(missing(Element::Node(node)))?
-            .has_label(label);
+        let before = self.labels_of(node)?;
         self.write_label(node, label, present)?;
-        self.undo.push(Undo::Label(node, label.to_owned(), had));
+        self.undo.push(Undo::Labels(node, before));
         Ok(())
     }
 
@@ -284,7 +303,7 @@ impl<G: CypherGraphMut> Access for ReadWrite<'_, G> {
                     old.into_iter()
                         .try_for_each(|(k, v)| self.write_property(el, &k, v))
                 }),
-                Undo::Label(n, label, had) => self.write_label(n, &label, had),
+                Undo::Labels(n, labels) => self.restore_labels(n, &labels),
             };
         }
     }
@@ -310,8 +329,14 @@ fn storable(properties: Properties) -> Result<Properties> {
 
 impl<'q, A: Access> Executor<'q, A> {
     /// `CREATE`: creates every unbound node and every relationship of the
-    /// pattern, binding them in `row`.
-    pub(super) fn create_pattern(&mut self, pattern: &GraphPattern, row: &mut Row) -> Result<()> {
+    /// pattern, binding them in `row`. With `merge`, a `null` property value
+    /// is an error (see [`Executor::created_properties`]).
+    pub(super) fn create_pattern(
+        &mut self,
+        pattern: &GraphPattern,
+        row: &mut Row,
+        merge: bool,
+    ) -> Result<()> {
         // Reject what cannot be created before creating anything. Only plain
         // labels are created: dropping `:A|B` or `:$(expr)` would silently
         // create a node without them.
@@ -329,7 +354,7 @@ impl<'q, A: Access> Executor<'q, A> {
         }
         let mut nodes = Vec::with_capacity(pattern.nodes.len());
         for node in &pattern.nodes {
-            let bound = node.binding.and_then(|b| row[b.0].clone());
+            let bound = node.binding.and_then(|b| row[b.0].as_deref().cloned());
             let id = match bound {
                 // A bound node may come from a parameter, so it must exist
                 // and not be pending deletion.
@@ -354,11 +379,11 @@ impl<'q, A: Access> Executor<'q, A> {
                         .iter()
                         .map(|l| self.q.labels[l.0].clone())
                         .collect();
-                    let properties = storable(self.properties(node.properties, row)?)?;
+                    let properties = self.created_properties(node.properties, row, merge)?;
                     let variable = node.binding.map(|b| self.binding_name(b));
                     let id = self.access.create_node(variable, labels, properties)?;
                     if let Some(b) = node.binding {
-                        row[b.0] = Some(Value::Node(id));
+                        row[b.0] = Some(Rc::new(Value::Node(id)));
                     }
                     id
                 }
@@ -379,7 +404,7 @@ impl<'q, A: Access> Executor<'q, A> {
                 RelationshipDirection::RightToLeft => (nodes[rel.right], nodes[rel.left]),
                 _ => (nodes[rel.left], nodes[rel.right]),
             };
-            let properties = storable(self.properties(rel.properties, row)?)?;
+            let properties = self.created_properties(rel.properties, row, merge)?;
             let variable = rel.binding.map(|b| self.binding_name(b));
             let id = self.access.create_edge(
                 variable,
@@ -389,21 +414,43 @@ impl<'q, A: Access> Executor<'q, A> {
                 properties,
             )?;
             if let Some(b) = rel.binding {
-                row[b.0] = Some(Value::Relationship(id));
+                row[b.0] = Some(Rc::new(Value::Relationship(id)));
             }
             rels.push(id);
         }
 
         for path in &pattern.paths {
-            let value = Value::Path(crate::value::Path {
+            let value = Rc::new(Value::Path(crate::value::Path {
                 nodes: path.nodes.iter().map(|&i| nodes[i]).collect(),
                 relationships: path.relationships.iter().map(|&i| rels[i]).collect(),
-            });
+            }));
             for binding in path.binding.into_iter().chain(path.subpath_binding) {
-                row[binding.0] = Some(value.clone());
+                row[binding.0] = Some(Rc::clone(&value));
             }
         }
         Ok(())
+    }
+
+    /// The properties of a new element: its evaluated property map without
+    /// `null` values. The map is evaluated after the earlier elements of the
+    /// pattern are bound, so it can read them.
+    ///
+    /// `MERGE` (`merge`) rejects a `null` value: it never matches, so the
+    /// clause would create a new element on every run.
+    fn created_properties(
+        &self,
+        expr: Option<decypher::hir::ExprId>,
+        row: &Row,
+        merge: bool,
+    ) -> Result<Properties> {
+        let properties = self.properties(expr, row)?;
+        if merge && let Some((key, _)) = properties.iter().find(|(_, v)| v.is_null()) {
+            return Err(CypherError::RuntimeError(format!(
+                "cannot MERGE with a null value for property `{key}`"
+            )));
+        }
+
+        storable(properties)
     }
 
     /// The query outlives the executor's borrows, so names from it can be
@@ -471,25 +518,10 @@ impl<'q, A: Access> Executor<'q, A> {
 
     /// `MERGE`: the matches of the pattern, or the pattern created once.
     pub(super) fn merge(&mut self, m: &MergeOp, row: Row) -> Result<Vec<Row>> {
-        // A `null` property never matches, so MERGE would create a new element
-        // on every run.
-        let property_maps = (m.pattern.nodes.iter().map(|n| n.properties))
-            .chain(m.pattern.relationships.iter().map(|r| r.properties));
-        for expr in property_maps {
-            if let Some((key, _)) = self
-                .properties(expr, &row)?
-                .iter()
-                .find(|(_, v)| v.is_null())
-            {
-                return Err(CypherError::RuntimeError(format!(
-                    "cannot MERGE with a null value for property `{key}`"
-                )));
-            }
-        }
         let matches = self.match_pattern(&m.pattern, &row, &[], None)?;
         if matches.is_empty() {
             let mut row = row;
-            self.create_pattern(&m.pattern, &mut row)?;
+            self.create_pattern(&m.pattern, &mut row, true)?;
             self.set_items(&m.on_create, &row)?;
             return Ok(vec![row]);
         }
@@ -566,7 +598,7 @@ impl<'q, A: Access> Executor<'q, A> {
                     entity: target,
                     value,
                 } => {
-                    let base = row[target.0].clone().unwrap_or_default();
+                    let base = bound(row, *target);
                     let map = self.eval(*value, row)?;
                     let Some(element) = self.element(base, "SET")? else {
                         continue;
@@ -582,7 +614,7 @@ impl<'q, A: Access> Executor<'q, A> {
                     }
                 }
                 SetItem::MergeProperties { entity, value } => {
-                    let base = row[entity.0].clone().unwrap_or_default();
+                    let base = bound(row, *entity);
                     let map = self.eval(*value, row)?;
                     let Some(element) = self.element(base, "SET")? else {
                         continue;
@@ -594,22 +626,20 @@ impl<'q, A: Access> Executor<'q, A> {
                         self.set_value(element, &k, v)?;
                     }
                 }
-                SetItem::SetLabels { node, labels } => {
-                    match row[node.0].clone().unwrap_or_default() {
-                        Value::Null => {}
-                        Value::Node(n) => {
-                            for label in self.label_names(labels, row)? {
-                                self.access.set_label(n, &label, true)?;
-                            }
-                        }
-                        other => {
-                            return Err(CypherError::TypeMismatch(format!(
-                                "SET labels expects a node, got {}",
-                                other.type_name()
-                            )));
+                SetItem::SetLabels { node, labels } => match bound(row, *node) {
+                    Value::Null => {}
+                    Value::Node(n) => {
+                        for label in self.label_names(labels, row)? {
+                            self.access.set_label(n, &label, true)?;
                         }
                     }
-                }
+                    other => {
+                        return Err(CypherError::TypeMismatch(format!(
+                            "SET labels expects a node, got {}",
+                            other.type_name()
+                        )));
+                    }
+                },
             }
         }
         Ok(())
@@ -639,22 +669,20 @@ impl<'q, A: Access> Executor<'q, A> {
                         self.access.set_property(element, &key, Value::Null)?;
                     }
                 }
-                RemoveItem::Labels { node, labels } => {
-                    match row[node.0].clone().unwrap_or_default() {
-                        Value::Null => {}
-                        Value::Node(n) => {
-                            for label in self.label_names(labels, row)? {
-                                self.access.set_label(n, &label, false)?;
-                            }
-                        }
-                        other => {
-                            return Err(CypherError::TypeMismatch(format!(
-                                "REMOVE labels expects a node, got {}",
-                                other.type_name()
-                            )));
+                RemoveItem::Labels { node, labels } => match bound(row, *node) {
+                    Value::Null => {}
+                    Value::Node(n) => {
+                        for label in self.label_names(labels, row)? {
+                            self.access.set_label(n, &label, false)?;
                         }
                     }
-                }
+                    other => {
+                        return Err(CypherError::TypeMismatch(format!(
+                            "REMOVE labels expects a node, got {}",
+                            other.type_name()
+                        )));
+                    }
+                },
             }
         }
         Ok(())

@@ -127,24 +127,12 @@ fn literal(value: &Value, out: &mut String) {
         }
         // `-9223372036854775808` is a negated literal that overflows.
         Value::Integer(i64::MIN) => out.push_str("-9223372036854775807 - 1"),
-        Value::String(s) => {
-            // Cypher string literals cannot hold raw line breaks or other
-            // control characters, so escape them.
-            out.push('\'');
-            for c in s.chars() {
-                match c {
-                    '\\' => out.push_str("\\\\"),
-                    '\'' => out.push_str("\\'"),
-                    '\n' => out.push_str("\\n"),
-                    '\r' => out.push_str("\\r"),
-                    '\t' => out.push_str("\\t"),
-                    c if c.is_control() => write!(out, "\\U{:08X}", u32::from(c)).unwrap(),
-                    c => out.push(c),
-                }
-            }
-            out.push('\'');
-        }
-        Value::Null | Value::Boolean(_) | Value::Integer(_) | Value::Float(_) => {
+        // `Display` writes these as Cypher literals.
+        Value::Null
+        | Value::Boolean(_)
+        | Value::Integer(_)
+        | Value::Float(_)
+        | Value::String(_) => {
             write!(out, "{value}").unwrap();
         }
         Value::List(items) => {

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 
 use super::Ordered;
 use crate::error::CypherError;
-use crate::value::Value;
+use crate::value::{Value, format_float};
 
 /// A function the engine implements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -718,7 +718,6 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
                 return Ok(Value::Null);
             }
             let s = match &args[0] {
-                Value::Null => return Ok(Value::Null),
                 Value::String(s) => s,
                 v => return Err(type_error("substring", v)),
             };
@@ -749,7 +748,6 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
                 return Ok(Value::Null);
             }
             let s = match &args[0] {
-                Value::Null => return Ok(Value::Null),
                 Value::String(s) => s,
                 v => return Err(type_error(name, v)),
             };
@@ -757,18 +755,12 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
             if f == S::Left && s.is_empty() {
                 return Ok(Value::String(String::new()));
             }
-            let n = match int_arg(name, &args[1])? {
-                Some(n) if n >= 0 => n as usize,
-                Some(_) => {
-                    return Err(CypherError::RuntimeError(format!(
-                        "{name}() expects a non-negative length"
-                    )));
-                }
-                None => {
-                    return Err(CypherError::RuntimeError(format!(
-                        "{name}() expects a length"
-                    )));
-                }
+            // Not `null`: checked above.
+            let n = int_arg(name, &args[1])?.unwrap_or_default();
+            let Ok(n) = usize::try_from(n) else {
+                return Err(CypherError::RuntimeError(format!(
+                    "{name}() expects a non-negative length"
+                )));
             };
             let count = s.chars().count();
             Ok(Value::String(if f == S::Left {
@@ -942,21 +934,6 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
         | S::Relationships
         | S::Length
         | S::Timestamp => unreachable!("evaluated by the executor"),
-    }
-}
-
-/// Renders a float the way `toString` does: always with a fractional part.
-pub(crate) fn format_float(x: f64) -> String {
-    if x.is_nan() {
-        "NaN".into()
-    } else if x.is_infinite() {
-        if x > 0.0 {
-            "Infinity".into()
-        } else {
-            "-Infinity".into()
-        }
-    } else {
-        format!("{x:?}")
     }
 }
 

@@ -1,10 +1,14 @@
 //! Pattern matching by backtracking over one mutable row.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use decypher::hir::pattern::{LabelExpr, PathMode, PathPattern, PathSelector};
-use decypher::hir::{ExprId, GraphPattern, RelationshipDirection, RelationshipLength};
+use decypher::hir::{ExprId, ExprKind, GraphPattern, RelationshipDirection, RelationshipLength};
 use petgraph::Direction;
 use petgraph::graph::{EdgeIndex, NodeIndex};
 
+use super::functions::{Function, Scalar};
 use super::{Access, Executor, Result, Row};
 use crate::element::{CypherEdge, CypherNode};
 use crate::error::CypherError;
@@ -20,12 +24,63 @@ enum Hop {
     Many(Vec<EdgeIndex>),
 }
 
+/// The property map of a pattern element, such as `{id: 1}` in `(n {id: 1})`.
+enum PropertyMap {
+    /// Evaluated before the search: the expression reads no variable that
+    /// the pattern binds.
+    Fixed(Properties),
+    /// Reads a variable that the pattern binds, such as `a.id` in
+    /// `(a)-->(b {id: a.id})`. The search checks it when the whole pattern
+    /// is bound.
+    Deferred(ExprId),
+}
+
+/// A variable-length relationship to match, seen from the pattern node that
+/// the search starts at.
+#[derive(Clone, Copy)]
+struct VarLength<'d> {
+    /// The position of the relationship in the pattern.
+    ri: usize,
+    /// The position of the pattern node at the far end.
+    end_pi: usize,
+    /// Whether the search starts at the left end of the relationship.
+    from_left: bool,
+    /// The directions to follow from each node.
+    dirs: &'d [Direction],
+    /// The fewest edges a match has.
+    min: usize,
+    /// The most edges a match has; `None` for no upper bound.
+    max: Option<usize>,
+}
+
+impl VarLength<'_> {
+    /// Whether a match can have `len` edges.
+    fn allows(&self, len: usize) -> bool {
+        len >= self.min && self.max.is_none_or(|m| len <= m)
+    }
+
+    /// `edges` in pattern order, from a trail that runs from the start node.
+    fn in_pattern_order(&self, mut edges: Vec<EdgeIndex>) -> Vec<EdgeIndex> {
+        if !self.from_left {
+            edges.reverse();
+        }
+
+        edges
+    }
+}
+
+/// The state of one backtracking search for the matches of a pattern.
 struct Search<'a, 'q, A: Access> {
+    /// The executor that evaluates expressions and reads the graph.
     ex: &'a Executor<'q, A>,
+    /// The pattern to match.
     pattern: &'a GraphPattern,
+    /// The clause `WHERE` predicates, checked on each complete match.
     predicates: &'a [ExprId],
-    node_props: Vec<Properties>,
-    rel_props: Vec<Properties>,
+    /// The property map of each pattern node, by node position.
+    node_props: Vec<PropertyMap>,
+    /// The property map of each pattern relationship, by position.
+    rel_props: Vec<PropertyMap>,
     nodes: Vec<Option<NodeIndex>>,
     hops: Vec<Option<Hop>>,
     /// Edges matched so far: a pattern uses each relationship at most once.
@@ -48,12 +103,12 @@ impl<'q, A: Access> Executor<'q, A> {
         let node_props = pattern
             .nodes
             .iter()
-            .map(|n| self.properties(n.properties, row))
+            .map(|n| self.pattern_map(n.properties, row))
             .collect::<Result<Vec<_>>>()?;
         let rel_props = pattern
             .relationships
             .iter()
-            .map(|r| self.properties(r.properties, row))
+            .map(|r| self.pattern_map(r.properties, row))
             .collect::<Result<Vec<_>>>()?;
         let mut search = Search {
             ex: self,
@@ -70,6 +125,62 @@ impl<'q, A: Access> Executor<'q, A> {
         let mut row = row.clone();
         search.step(&mut row)?;
         Ok(search.out)
+    }
+
+    /// The property map `expr` of a pattern element: evaluated now when it is
+    /// fixed for the whole search, deferred otherwise.
+    fn pattern_map(&self, expr: Option<ExprId>, row: &Row) -> Result<PropertyMap> {
+        match expr {
+            Some(expr) if !self.is_fixed(expr, row) => Ok(PropertyMap::Deferred(expr)),
+            _ => Ok(PropertyMap::Fixed(self.properties(expr, row)?)),
+        }
+    }
+
+    /// Whether `expr` has the same value for every match of a pattern: it
+    /// reads only literals, parameters and variables that `row` binds
+    /// already, through operators and deterministic functions. Other
+    /// expressions (`rand()`, comprehensions, subqueries) count as not fixed.
+    pub(super) fn is_fixed(&self, expr: ExprId, row: &Row) -> bool {
+        match &self.q.hir.arenas.expressions.get(expr).kind {
+            ExprKind::Literal(_) | ExprKind::Parameter(_) => true,
+            ExprKind::Binding(b) => row.get(b.0).is_some_and(Option::is_some),
+            ExprKind::Property { base: e, .. }
+            | ExprKind::Unary { expr: e, .. }
+            | ExprKind::IsNull { operand: e, .. } => self.is_fixed(*e, row),
+            ExprKind::Binary { left, right, .. } => self.all_fixed([*left, *right], row),
+            ExprKind::In { lhs, rhs } => self.all_fixed([*lhs, *rhs], row),
+            ExprKind::ListIndex { list, index } => self.all_fixed([*list, *index], row),
+            ExprKind::ListSlice { list, start, end } => {
+                self.all_fixed(std::iter::once(*list).chain(*start).chain(*end), row)
+            }
+            ExprKind::Comparison { left, operators } => self.all_fixed(
+                std::iter::once(*left).chain(operators.iter().map(|(_, e)| *e)),
+                row,
+            ),
+            ExprKind::List(items) => self.all_fixed(items.iter().copied(), row),
+            ExprKind::Map(entries) => self.all_fixed(entries.iter().map(|(_, e)| *e), row),
+            ExprKind::Case(case) => self.all_fixed(
+                case.scrutinee
+                    .into_iter()
+                    .chain(case.alternatives.iter().flat_map(|a| [a.when, a.then]))
+                    .chain(case.default),
+                row,
+            ),
+            ExprKind::FunctionCall { function, args, .. } => {
+                let deterministic = !matches!(
+                    self.q.functions[function.0],
+                    Function::Scalar(Scalar::Rand | Scalar::RandomUuid) | Function::Aggregate(_)
+                );
+                deterministic && self.all_fixed(args.iter().copied(), row)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether every expression of `exprs` is fixed (see
+    /// [`Executor::is_fixed`]).
+    fn all_fixed(&self, exprs: impl IntoIterator<Item = ExprId>, row: &Row) -> bool {
+        exprs.into_iter().all(|e| self.is_fixed(e, row))
     }
 
     /// Matches of a single-chain pattern with its whole path bound to `path`,
@@ -202,7 +313,7 @@ pub(super) fn null_unbound(pattern: &GraphPattern, mut row: Row) -> Row {
         .chain(pattern.relationships.iter().filter_map(|r| r.binding))
         .chain(pattern.paths.iter().flat_map(path_bindings));
     for b in bindings {
-        row[b.0].get_or_insert(Value::Null);
+        row[b.0].get_or_insert_with(|| Rc::new(Value::Null));
     }
     row
 }
@@ -270,7 +381,7 @@ impl<A: Access> Search<'_, '_, A> {
     /// unbound, `Some(None)` when bound to something that is not a node.
     fn bound_node(&self, ni: usize, row: &Row) -> Option<Option<NodeIndex>> {
         let b = self.pattern.nodes[ni].binding?;
-        match row[b.0].as_ref()? {
+        match row[b.0].as_deref()? {
             Value::Node(n) => Some(Some(*n)),
             _ => Some(None),
         }
@@ -308,7 +419,10 @@ impl<A: Access> Search<'_, '_, A> {
                 return Ok(false);
             }
         }
-        Ok(props_match(&self.node_props[ni], |k| weight.property(k)))
+        Ok(match &self.node_props[ni] {
+            PropertyMap::Fixed(expected) => props_match(expected, |k| weight.property(k)),
+            PropertyMap::Deferred(_) => true,
+        })
     }
 
     fn edge_ok(&self, ri: usize, e: EdgeIndex, row: &Row) -> Result<bool> {
@@ -336,16 +450,19 @@ impl<A: Access> Search<'_, '_, A> {
                 return Ok(false);
             }
         }
-        Ok(props_match(&self.rel_props[ri], |k| weight.property(k)))
+        Ok(match &self.rel_props[ri] {
+            PropertyMap::Fixed(expected) => props_match(expected, |k| weight.property(k)),
+            PropertyMap::Deferred(_) => true,
+        })
     }
 
-    fn assign_node(&mut self, ni: usize, n: NodeIndex, row: &mut Row) -> Option<Option<Value>> {
+    fn assign_node(&mut self, ni: usize, n: NodeIndex, row: &mut Row) -> Option<Option<Rc<Value>>> {
         self.nodes[ni] = Some(n);
         let b = self.pattern.nodes[ni].binding?;
-        Some(row[b.0].replace(Value::Node(n)))
+        Some(row[b.0].replace(Rc::new(Value::Node(n))))
     }
 
-    fn unassign_node(&mut self, ni: usize, saved: Option<Option<Value>>, row: &mut Row) {
+    fn unassign_node(&mut self, ni: usize, saved: Option<Option<Rc<Value>>>, row: &mut Row) {
         self.nodes[ni] = None;
         if let (Some(b), Some(old)) = (self.pattern.nodes[ni].binding, saved) {
             row[b.0] = old;
@@ -388,7 +505,7 @@ impl<A: Access> Search<'_, '_, A> {
         let start = self.nodes[start_pi].expect("expanded from a matched node");
         let dirs = Self::directions(rel.direction, from_left);
         // A relationship variable bound by an earlier clause.
-        let bound_edge = rel.binding.and_then(|b| row[b.0].clone());
+        let bound_edge = rel.binding.and_then(|b| row[b.0].as_deref().cloned());
 
         match rel.length {
             RelationshipLength::Single => {
@@ -409,29 +526,28 @@ impl<A: Access> Search<'_, '_, A> {
                 Ok(())
             }
             RelationshipLength::Variable { min, max } => {
-                let (min, max) = (min.unwrap_or(1) as usize, max.map(|m| m as usize));
-                if let Some(bound) = bound_edge {
-                    return self.follow(ri, start, end_pi, from_left, dirs, (min, max), bound, row);
+                let leg = VarLength {
+                    ri,
+                    end_pi,
+                    from_left,
+                    dirs,
+                    min: min.unwrap_or(1) as usize,
+                    max: max.map(|m| m as usize),
+                };
+                match bound_edge {
+                    Some(bound) => self.follow(leg, start, bound, row),
+                    None => self.walk(leg, start, row),
                 }
-                let mut trail = Vec::new();
-                self.walk(
-                    ri, start, end_pi, from_left, dirs, min, max, &mut trail, row,
-                )
             }
         }
     }
 
     /// Matches a variable-length relationship bound by an earlier clause: its
     /// edges, in pattern order, must form a walk from `start`.
-    #[allow(clippy::too_many_arguments)]
     fn follow(
         &mut self,
-        ri: usize,
+        leg: VarLength<'_>,
         start: NodeIndex,
-        end_pi: usize,
-        from_left: bool,
-        dirs: &[Direction],
-        (min, max): (usize, Option<usize>),
         bound: Value,
         row: &mut Row,
     ) -> Result<()> {
@@ -440,7 +556,7 @@ impl<A: Access> Search<'_, '_, A> {
         let Value::List(items) = bound else {
             return Ok(());
         };
-        if items.len() < min || max.is_some_and(|m| items.len() > m) {
+        if !leg.allows(items.len()) {
             return Ok(());
         }
         let mut edges = Vec::with_capacity(items.len());
@@ -450,63 +566,96 @@ impl<A: Access> Search<'_, '_, A> {
                 _ => return Ok(()),
             }
         }
-        let mut walk = edges.clone();
-        if !from_left {
-            walk.reverse();
-        }
+        // The pattern order reversed is the order from the start node.
+        let walk = leg.in_pattern_order(edges.clone());
         let mut at = start;
         for &e in &walk {
-            let Some((_, next)) = self.edges_from(at, dirs).into_iter().find(|(x, _)| *x == e)
+            let Some((_, next)) = self
+                .edges_from(at, leg.dirs)
+                .into_iter()
+                .find(|(x, _)| *x == e)
             else {
                 return Ok(());
             };
-            if !self.edge_ok(ri, e, row)? {
+            if !self.edge_ok(leg.ri, e, row)? {
                 return Ok(());
             }
             at = next;
         }
-        if self.node_ok(end_pi, at, row)? {
-            self.with_hop(ri, Hop::Many(edges), &walk, end_pi, at, row)?;
+        if self.node_ok(leg.end_pi, at, row)? {
+            self.with_hop(leg.ri, Hop::Many(edges), &walk, leg.end_pi, at, row)?;
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        &mut self,
-        ri: usize,
-        at: NodeIndex,
-        end_pi: usize,
-        from_left: bool,
-        dirs: &[Direction],
-        min: usize,
-        max: Option<usize>,
-        trail: &mut Vec<EdgeIndex>,
-        row: &mut Row,
-    ) -> Result<()> {
-        if trail.len() >= min && self.node_ok(end_pi, at, row)? {
-            let mut edges = trail.clone();
-            if !from_left {
-                edges.reverse();
+    /// Matches a variable-length relationship from `start`: every trail of
+    /// `min..=max` distinct edges that ends at an acceptable node, in
+    /// depth-first order.
+    ///
+    /// The search keeps an explicit stack, so a long trail (a chain of many
+    /// thousand edges) cannot overflow the call stack.
+    fn walk(&mut self, leg: VarLength<'_>, start: NodeIndex, row: &mut Row) -> Result<()> {
+        let mut trail: Vec<EdgeIndex> = Vec::new();
+        let mut on_trail: HashSet<EdgeIndex> = HashSet::new();
+        // `frames[d]` holds the edges still to try from the node at trail
+        // length `d`, so `frames.len() == trail.len() + 1`.
+        let mut frames: Vec<std::vec::IntoIter<(EdgeIndex, NodeIndex)>> = Vec::new();
+        let mut at = start;
+        loop {
+            if trail.len() >= leg.min && self.node_ok(leg.end_pi, at, row)? {
+                let edges = leg.in_pattern_order(trail.clone());
+                self.with_hop(leg.ri, Hop::Many(edges), &trail, leg.end_pi, at, row)?;
             }
-            let used = trail.clone();
-            self.with_hop(ri, Hop::Many(edges), &used, end_pi, at, row)?;
+
+            if self.done() {
+                return Ok(());
+            }
+
+            let at_max = leg.max.is_some_and(|m| trail.len() >= m);
+            let next = if at_max {
+                Vec::new()
+            } else {
+                self.edges_from(at, leg.dirs)
+            };
+            frames.push(next.into_iter());
+            let Some(next) = self.next_step(leg.ri, &mut frames, &mut trail, &mut on_trail, row)?
+            else {
+                return Ok(());
+            };
+            at = next;
         }
-        if self.done() || max.is_some_and(|m| trail.len() >= m) {
-            return Ok(());
-        }
-        for (e, next) in self.edges_from(at, dirs) {
-            if trail.contains(&e) || !self.edge_ok(ri, e, row)? {
+    }
+
+    /// Moves the walk one edge deeper: the next untried edge of the deepest
+    /// frame that is not on the trail and matches the pattern. Exhausted
+    /// frames are dropped with the edge that led to them. `None` when no
+    /// frame has an edge left.
+    fn next_step(
+        &self,
+        ri: usize,
+        frames: &mut Vec<std::vec::IntoIter<(EdgeIndex, NodeIndex)>>,
+        trail: &mut Vec<EdgeIndex>,
+        on_trail: &mut HashSet<EdgeIndex>,
+        row: &Row,
+    ) -> Result<Option<NodeIndex>> {
+        while let Some(frame) = frames.last_mut() {
+            let Some((e, next)) = frame.next() else {
+                frames.pop();
+                if let Some(e) = trail.pop() {
+                    on_trail.remove(&e);
+                }
+                continue;
+            };
+            if on_trail.contains(&e) || !self.edge_ok(ri, e, row)? {
                 continue;
             }
+
             trail.push(e);
-            self.walk(ri, next, end_pi, from_left, dirs, min, max, trail, row)?;
-            trail.pop();
-            if self.done() {
-                break;
-            }
+            on_trail.insert(e);
+            return Ok(Some(next));
         }
-        Ok(())
+
+        Ok(None)
     }
 
     /// Binds relationship `ri` and its far node, then continues the search.
@@ -524,7 +673,7 @@ impl<A: Access> Search<'_, '_, A> {
             Hop::Many(es) => Value::List(es.iter().map(|&e| Value::Relationship(e)).collect()),
         };
         let binding = self.pattern.relationships[ri].binding;
-        let saved_rel = binding.map(|b| row[b.0].replace(rel_value));
+        let saved_rel = binding.map(|b| row[b.0].replace(Rc::new(rel_value)));
         let used_before = self.used.len();
         self.used.extend_from_slice(edges);
         self.hops[ri] = Some(hop);
@@ -554,12 +703,58 @@ impl<A: Access> Search<'_, '_, A> {
         let mut saved = Vec::new();
         for path in &self.pattern.paths {
             for binding in path_bindings(path) {
-                let value = Some(Value::Path(self.path(path)?));
+                let value = Some(Rc::new(Value::Path(self.path(path)?)));
                 saved.push((binding.0, std::mem::replace(&mut row[binding.0], value)));
             }
         }
-        // Inline predicates may name any variable of the pattern, so they
-        // are checked once everything is bound.
+        if self.deferred_maps_match(row)? && self.predicates_hold(row)? {
+            self.out.push(row.clone());
+        }
+
+        for (slot, old) in saved.into_iter().rev() {
+            row[slot] = old;
+        }
+        Ok(())
+    }
+
+    /// Whether every matched element has the properties of its deferred
+    /// property map, evaluated on the complete match in `row`.
+    fn deferred_maps_match(&self, row: &Row) -> Result<bool> {
+        let graph = self.ex.graph();
+        for (ni, map) in self.node_props.iter().enumerate() {
+            let PropertyMap::Deferred(expr) = map else {
+                continue;
+            };
+            let expected = self.ex.properties(Some(*expr), row)?;
+            let weight = self.nodes[ni].and_then(|n| graph.node(n));
+            if !weight.is_some_and(|w| props_match(&expected, |k| w.property(k))) {
+                return Ok(false);
+            }
+        }
+
+        for (ri, map) in self.rel_props.iter().enumerate() {
+            let PropertyMap::Deferred(expr) = map else {
+                continue;
+            };
+            let expected = self.ex.properties(Some(*expr), row)?;
+            let edges = self.hop_edges(ri).unwrap_or_default();
+            let matches = |e: &EdgeIndex| {
+                graph
+                    .edge(*e)
+                    .is_some_and(|w| props_match(&expected, |k| w.property(k)))
+            };
+            if !edges.iter().all(matches) {
+                return Ok(false);
+            }
+        }
+
+        Ok(true)
+    }
+
+    /// Whether the inline `WHERE`s of the pattern and the clause `WHERE`
+    /// hold. Inline predicates can name any variable of the pattern, so the
+    /// search checks them on the complete match only.
+    fn predicates_hold(&self, row: &Row) -> Result<bool> {
         let pattern = self.pattern;
         let predicates = pattern
             .nodes
@@ -568,20 +763,22 @@ impl<A: Access> Search<'_, '_, A> {
             .chain(pattern.relationships.iter().filter_map(|r| r.predicate))
             .chain(pattern.predicates.iter().copied())
             .chain(self.predicates.iter().copied());
-        let mut matched = true;
         for p in predicates {
             if !self.ex.is_true(p, row)? {
-                matched = false;
-                break;
+                return Ok(false);
             }
         }
-        if matched {
-            self.out.push(row.clone());
+
+        Ok(true)
+    }
+
+    /// The edges that relationship `ri` matched, in pattern order; `None`
+    /// while it is unmatched.
+    fn hop_edges(&self, ri: usize) -> Option<&[EdgeIndex]> {
+        match self.hops[ri].as_ref()? {
+            Hop::One(e) => Some(std::slice::from_ref(e)),
+            Hop::Many(es) => Some(es),
         }
-        for (slot, old) in saved.into_iter().rev() {
-            row[slot] = old;
-        }
-        Ok(())
     }
 
     fn path(&self, binding: &PathPattern) -> Result<Path> {
@@ -597,11 +794,9 @@ impl<A: Access> Search<'_, '_, A> {
         };
         let mut at = first;
         for &ri in &binding.relationships {
-            let edges: &[EdgeIndex] = match self.hops[ri].as_ref() {
-                Some(Hop::One(e)) => std::slice::from_ref(e),
-                Some(Hop::Many(es)) => es,
-                None => return Err(CypherError::RuntimeError("unmatched path step".into())),
-            };
+            let edges = self
+                .hop_edges(ri)
+                .ok_or_else(|| CypherError::RuntimeError("unmatched path step".into()))?;
             for &e in edges {
                 let (s, t) = graph
                     .endpoints(e)
