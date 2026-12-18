@@ -1,5 +1,5 @@
-# Known openCypher TCK execution failures; see tests/tck.rs.
-# Format: <feature>:<scenario line>[#<example row>] # <reason>
+# Known openCypher TCK failures; see tests/tck.rs.
+# Format: <feature>:<scenario line or name>[#<example row>] # <reason>
 # Regenerate with: TCK_BLESS=1 cargo test --test tck
 clauses/match/Match3.feature:556 # expected SyntaxError should be raised at compile time: RelationshipUniquenessViolation, got 0 row(s)
 clauses/return-orderby/ReturnOrderBy6.feature:82 # expected SyntaxError should be raised at compile time: AmbiguousAggregationExpression, got 0 row(s)
@@ -70,15 +70,6 @@ clauses/with-orderBy/WithOrderBy2.feature:614#1 # setup failed: unsupported clau
 clauses/with-orderBy/WithOrderBy2.feature:614#2 # setup failed: unsupported clause or feature: function datetime()
 clauses/with-orderBy/WithOrderBy4.feature:337 # expected SyntaxError should be raised at compile time: UndefinedVariable, got 2 row(s)
 clauses/with-orderBy/WithOrderBy4.feature:358 # expected SyntaxError should be raised at compile time: UndefinedVariable, got 2 row(s)
-expressions/existentialSubqueries/ExistentialSubquery1.feature:33 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery1.feature:53 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery1.feature:74 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery1.feature:93 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery2.feature:33 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery2.feature:54 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery3.feature:33 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery3.feature:56 # unsupported: EXISTS / COUNT / COLLECT subqueries
-expressions/existentialSubqueries/ExistentialSubquery3.feature:79 # unsupported: EXISTS / COUNT / COLLECT subqueries
 expressions/temporal/Temporal1.feature:120#1 # unsupported: function date()
 expressions/temporal/Temporal1.feature:120#2 # unsupported: function date()
 expressions/temporal/Temporal1.feature:120#3 # unsupported: function date()

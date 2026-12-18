@@ -1,0 +1,1 @@
+MATCH (p:P) WHERE EXISTS { MATCH (p)-->(q) WHERE COUNT { (q)-->() } > 0 } OPTIONAL CALL (p) { MATCH (p)-->(q) RETURN COLLECT { UNWIND [1, 2] AS x RETURN x } AS l UNION RETURN [] AS l } RETURN p, l

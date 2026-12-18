@@ -10,10 +10,11 @@ mod eval;
 pub(crate) mod functions;
 mod mutate;
 mod pattern;
+mod subquery;
 mod type_predicate;
 mod value_type;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
@@ -64,15 +65,15 @@ pub(crate) struct Executor<'q, A: Access> {
     /// The prepared query: its units and its statements.
     query: &'q Query,
     /// The unit (HIR arenas and names) of the branch being executed.
-    q: &'q Unit,
+    q: Cell<&'q Unit>,
     /// The graph, and the undo log of the changes to it.
     access: A,
     /// Parameter values per unit, indexed by its `ParameterId`s.
     unit_params: Vec<Vec<Value>>,
     /// The index of `q` in the query's units.
-    unit: usize,
+    unit: Cell<usize>,
     /// Row width of `q`: its number of bindings.
-    slots: usize,
+    slots: Cell<usize>,
     /// Nodes that `DELETE` marks. [`Executor::apply_deletes`] removes them
     /// after the last statement; until then, the search skips them.
     deleted_nodes: HashSet<NodeIndex>,
@@ -118,11 +119,11 @@ impl<'q, A: Access> Executor<'q, A> {
             .collect::<Result<Vec<_>>>()?;
         let mut ex = Executor {
             query,
-            q: &query.units[0],
+            q: Cell::new(&query.units[0]),
             access,
             unit_params,
-            unit: 0,
-            slots: 0,
+            unit: Cell::new(0),
+            slots: Cell::new(0),
             deleted_nodes: HashSet::new(),
             deleted_edges: HashSet::new(),
             started_ms: std::time::SystemTime::now()
@@ -140,16 +141,23 @@ impl<'q, A: Access> Executor<'q, A> {
         }
     }
 
-    /// Makes `unit` the one expressions, names and parameters resolve against.
-    fn enter_unit(&mut self, unit: usize) {
-        self.unit = unit;
-        self.q = &self.query.units[unit];
-        self.slots = self.q.hir.arenas.bindings.iter().count();
+    /// Makes `unit` the one expressions, names and parameters resolve
+    /// against, and returns the unit that was current before.
+    fn enter_unit(&self, unit: usize) -> usize {
+        let q = &self.query.units[unit];
+        self.q.set(q);
+        self.slots.set(q.hir.arenas.bindings.iter().count());
+        self.unit.replace(unit)
+    }
+
+    /// The unit that expressions, names and parameters resolve against.
+    pub(super) fn q(&self) -> &'q Unit {
+        self.q.get()
     }
 
     /// The value of a parameter of the current unit.
     pub(super) fn param(&self, id: decypher::hir::arena::ParameterId) -> &Value {
-        &self.unit_params[self.unit][id.0]
+        &self.unit_params[self.unit.get()][id.0]
     }
 
     /// Runs the statements in order and applies the deferred deletes at the
@@ -181,8 +189,8 @@ impl<'q, A: Access> Executor<'q, A> {
     /// branch has no `RETURN`.
     fn run_branch(&mut self, branch: &Branch) -> Result<Vec<Vec<Value>>> {
         self.enter_unit(branch.unit);
-        let mut rows = vec![vec![None; self.slots]];
-        for part in &self.q.hir.parts[branch.parts.clone()] {
+        let mut rows = vec![vec![None; self.slots.get()]];
+        for part in &self.q().hir.parts[branch.parts.clone()] {
             rows = self.ops(&part.operations, rows)?;
         }
         if !branch.returns {
@@ -207,21 +215,6 @@ impl<'q, A: Access> Executor<'q, A> {
     /// it, which tell a `MATCH` how many rows it must find.
     fn op(&mut self, op: &'q Operation, rows: Vec<Row>, rest: &[Operation]) -> Result<Vec<Row>> {
         match op {
-            Operation::Match(m) => self.match_rows(m, &rows, rest),
-            Operation::OptionalMatch(m) => self.optional_match(m, rows),
-            Operation::Unwind(u) => self.unwind(u, rows),
-            Operation::Filter(f) => self.filter(f, rows),
-            Operation::Project(p) => self.project(p, rows),
-            Operation::Aggregate(a) => self.aggregate(a, &rows),
-            Operation::Sort(s) => self.sort(s, rows),
-            Operation::Skip(s) => {
-                let n = self.count(s.count, "SKIP")?;
-                Ok(rows.into_iter().skip(n).collect())
-            }
-            Operation::Limit(l) => {
-                let n = self.count(l.count, "LIMIT")?;
-                Ok(rows.into_iter().take(n).collect())
-            }
             Operation::Create(c) => self.create(c, rows),
             Operation::Merge(m) => self.merge_rows(m, rows),
             Operation::Set(s) => {
@@ -246,22 +239,73 @@ impl<'q, A: Access> Executor<'q, A> {
                 self.foreach(f, &rows)?;
                 Ok(rows)
             }
+            Operation::CallSubquery(c) => self.call_subquery(op, c, rows),
+            _ => self.read_op(op, rows, rest, None),
+        }
+    }
+
+    /// Runs an operation that does not change the graph. Subquery
+    /// expressions run their bodies through this, so they cannot change the
+    /// graph either. `tail` is the most rows that the caller uses from the
+    /// end of `rest`; see [`Executor::rows_needed`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] for an operation that changes
+    /// the graph, and the errors of the operation.
+    fn read_op(
+        &self,
+        op: &'q Operation,
+        rows: Vec<Row>,
+        rest: &[Operation],
+        tail: Option<usize>,
+    ) -> Result<Vec<Row>> {
+        match op {
+            Operation::Match(m) => self.match_rows(m, &rows, rest, tail),
+            Operation::OptionalMatch(m) => self.optional_match(m, rows),
+            Operation::Unwind(u) => self.unwind(u, rows),
+            Operation::Filter(f) => self.filter(f, rows),
+            Operation::Project(p) => self.project(p, rows),
+            Operation::Aggregate(a) => self.aggregate(a, &rows),
+            Operation::Sort(s) => self.sort(s, rows),
+            Operation::Skip(s) => {
+                let n = self.count(s.count, "SKIP")?;
+                Ok(rows.into_iter().skip(n).collect())
+            }
+            Operation::Limit(l) => {
+                let n = self.count(l.count, "LIMIT")?;
+                Ok(rows.into_iter().take(n).collect())
+            }
             Operation::Return(_) | Operation::Finish => Ok(rows),
-            Operation::CallSubquery(_) => Err(CypherError::Unsupported("CALL subqueries".into())),
+            Operation::CallSubquery(c) => self.call_subquery_read(op, c, rows),
             Operation::CallProcedure(_) => Err(CypherError::Unsupported("procedure calls".into())),
             Operation::LoadCsv(_) => Err(CypherError::Unsupported("LOAD CSV".into())),
             Operation::Union(_) => Err(CypherError::Unsupported("nested UNION".into())),
             Operation::Show(_) => Err(CypherError::Unsupported("SHOW commands".into())),
+            Operation::Create(_)
+            | Operation::Merge(_)
+            | Operation::Set(_)
+            | Operation::Remove(_)
+            | Operation::Delete(_)
+            | Operation::Foreach(_) => Err(CypherError::InvalidQuery(
+                "EXISTS, COUNT and COLLECT subqueries cannot change the graph".into(),
+            )),
         }
     }
 
     /// `MATCH`: every match of the pattern for each row.
     ///
-    /// `rest` gives the most rows that the operations after the `MATCH`
-    /// need. The search stops when it has found that many.
-    fn match_rows(&self, m: &MatchOp, rows: &[Row], rest: &[Operation]) -> Result<Vec<Row>> {
+    /// `rest` and `tail` give the most rows that the operations after the
+    /// `MATCH` need. The search stops when it has found that many.
+    fn match_rows(
+        &self,
+        m: &MatchOp,
+        rows: &[Row],
+        rest: &[Operation],
+        tail: Option<usize>,
+    ) -> Result<Vec<Row>> {
         reject_match_mode(m)?;
-        let limit = self.rows_needed(rest)?;
+        let limit = self.rows_needed(rest, tail)?;
         let mut out = Vec::new();
         for row in rows {
             let remaining = limit.map(|l| l.saturating_sub(out.len()));
@@ -473,7 +517,7 @@ impl<'q, A: Access> Executor<'q, A> {
             let group = match index.entry(Ordered(key)) {
                 Entry::Occupied(e) => *e.get(),
                 Entry::Vacant(e) => {
-                    groups.push((e.key().0.clone(), new_group(self.q)?));
+                    groups.push((e.key().0.clone(), new_group(self.q())?));
                     *e.insert(groups.len() - 1)
                 }
             };
@@ -491,11 +535,11 @@ impl<'q, A: Access> Executor<'q, A> {
             }
         }
         if groups.is_empty() && a.grouping_keys.is_empty() {
-            groups.push((Vec::new(), new_group(self.q)?));
+            groups.push((Vec::new(), new_group(self.q())?));
         }
         let mut out = Vec::with_capacity(groups.len());
         for (key, accs) in groups {
-            let mut row = vec![None; self.slots];
+            let mut row = vec![None; self.slots.get()];
             for (k, value) in a.grouping_keys.iter().zip(key) {
                 row[k.alias.0] = Some(Rc::new(value));
             }
@@ -508,15 +552,17 @@ impl<'q, A: Access> Executor<'q, A> {
     }
 
     /// The most rows that the operations in `rest` use, when they map rows
-    /// one to one up to a `LIMIT`: a `MATCH` before them can then stop early.
+    /// one to one up to a `LIMIT`, or up to the end of `rest` when the caller
+    /// uses at most `tail` rows: a `MATCH` before them can then stop early.
     /// `None` when they can use every row, or when a `SKIP` / `LIMIT` count
     /// can change between evaluations (`rand()`).
-    fn rows_needed(&self, rest: &[Operation]) -> Result<Option<usize>> {
+    fn rows_needed(&self, rest: &[Operation], tail: Option<usize>) -> Result<Option<usize>> {
         let no_row = Row::new();
         let mut skipped = 0_usize;
         for op in rest {
             match op {
                 Operation::Project(p) if !p.distinct => {}
+                Operation::Return(_) | Operation::Finish => {}
                 Operation::Skip(s) if self.is_fixed(s.count, &no_row) => {
                     skipped = skipped.saturating_add(self.count(s.count, "SKIP")?);
                 }
@@ -527,12 +573,12 @@ impl<'q, A: Access> Executor<'q, A> {
             }
         }
 
-        Ok(None)
+        Ok(tail.map(|t| skipped.saturating_add(t)))
     }
 
     /// The row count of `SKIP` / `LIMIT`: a non-negative integer.
     fn count(&self, expr: ExprId, clause: &str) -> Result<usize> {
-        match self.eval(expr, &vec![None; self.slots])? {
+        match self.eval(expr, &vec![None; self.slots.get()])? {
             // Saturates: no result has more than usize::MAX rows.
             Value::Integer(n) if n >= 0 => Ok(usize::try_from(n).unwrap_or(usize::MAX)),
             other => Err(CypherError::InvalidQuery(format!(

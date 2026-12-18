@@ -173,7 +173,7 @@ impl<A: Access> Executor<'_, A> {
     /// already, through operators and deterministic functions. Other
     /// expressions (`rand()`, comprehensions, subqueries) count as not fixed.
     pub(super) fn is_fixed(&self, expr: ExprId, row: &Row) -> bool {
-        match &self.q.hir.arenas.expressions.get(expr).kind {
+        match &self.q().hir.arenas.expressions.get(expr).kind {
             ExprKind::Literal(_) | ExprKind::Parameter(_) => true,
             ExprKind::Binding(b) => row.get(b.0).is_some_and(Option::is_some),
             ExprKind::Property { base: e, .. }
@@ -200,7 +200,7 @@ impl<A: Access> Executor<'_, A> {
             ),
             ExprKind::FunctionCall { function, args, .. } => {
                 let deterministic = !matches!(
-                    self.q.functions[function.0],
+                    self.q().functions[function.0],
                     Function::Scalar(Scalar::Rand | Scalar::RandomUuid) | Function::Aggregate(_)
                 );
                 deterministic && self.all_fixed(args.iter().copied(), row)
@@ -250,9 +250,9 @@ impl<A: Access> Executor<'_, A> {
     ) -> Result<bool> {
         Ok(match expr {
             LabelExpr::Name(id) => has(if for_types {
-                &self.q.rel_types[id.0]
+                &self.q().rel_types[id.0]
             } else {
-                &self.q.labels[id.0]
+                &self.q().labels[id.0]
             }),
             LabelExpr::Wildcard => any,
             // `$(…)` / `$all(…)` needs every listed label or type, so a list
@@ -452,7 +452,7 @@ impl<A: Access> Search<'_, '_, A> {
         if !p
             .labels
             .iter()
-            .all(|l| weight.has_label(&self.ex.q.labels[l.0]))
+            .all(|l| weight.has_label(&self.ex.q().labels[l.0]))
         {
             return Ok(false);
         }
@@ -486,7 +486,7 @@ impl<A: Access> Search<'_, '_, A> {
             && !p
                 .types
                 .iter()
-                .any(|t| weight.rel_type() == self.ex.q.rel_types[t.0])
+                .any(|t| weight.rel_type() == self.ex.q().rel_types[t.0])
         {
             return Ok(false);
         }
