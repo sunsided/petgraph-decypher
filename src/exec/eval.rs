@@ -329,9 +329,6 @@ fn literal(lit: &Literal) -> Value {
 fn unsupported(expr: &ExprKind) -> CypherError {
     CypherError::Unsupported(
         match expr {
-            ExprKind::ExistsSubquery(_)
-            | ExprKind::CountSubquery(_)
-            | ExprKind::CollectSubquery(_) => "EXISTS / COUNT / COLLECT subqueries",
             ExprKind::Chronological { .. } => "chronological comparisons (IS BEFORE, IS AFTER, …)",
             _ => "this expression",
         }
@@ -417,9 +414,9 @@ impl<A: Access> Executor<'_, A> {
     /// element, [`CypherError::DivisionByZero`] for an integer division by 0,
     /// [`CypherError::InvalidQuery`] for an invalid `=~` pattern or `IS ::`
     /// type, and [`CypherError::Unsupported`] for expressions that this crate
-    /// does not run (subqueries and chronological comparisons).
+    /// does not run (chronological comparisons).
     pub(super) fn eval(&self, id: ExprId, row: &Row) -> Result<Value> {
-        let q = self.q;
+        let q = self.q();
         let expr = &q.hir.arenas.expressions.get(id).kind;
         match expr {
             ExprKind::Literal(lit) => Ok(literal(lit)),
@@ -467,8 +464,8 @@ impl<A: Access> Executor<'_, A> {
             ExprKind::InterpolatedString { parts } => self.interpolated_string(parts, row),
             ExprKind::ExistsSubquery(_)
             | ExprKind::CountSubquery(_)
-            | ExprKind::CollectSubquery(_)
-            | ExprKind::Chronological { .. } => Err(unsupported(expr)),
+            | ExprKind::CollectSubquery(_) => self.expr_subquery(id, expr, row),
+            ExprKind::Chronological { .. } => Err(unsupported(expr)),
         }
     }
 
@@ -572,7 +569,7 @@ impl<A: Access> Executor<'_, A> {
 
     /// Evaluates the `entries` of a map literal in source order.
     fn eval_map(&self, entries: &[(PropertyKeyId, ExprId)], row: &Row) -> Result<Value> {
-        let q = self.q;
+        let q = self.q();
         Ok(Value::Map(
             entries
                 .iter()
@@ -816,7 +813,7 @@ impl<A: Access> Executor<'_, A> {
     /// A `null` base gives `null`. A node that is not in the graph has no
     /// labels.
     fn node_labels(&self, base: ExprId, labels: &[LabelId], row: &Row) -> Result<Value> {
-        let q = self.q;
+        let q = self.q();
         match self.eval(base, row)? {
             Value::Null => Ok(Value::Null),
             Value::Node(n) => {
@@ -949,7 +946,7 @@ impl<A: Access> Executor<'_, A> {
         items: &[MapProjectionItem],
         row: &Row,
     ) -> Result<Value> {
-        let q = self.q;
+        let q = self.q();
         let base = bound(row, base);
         if base.is_null() {
             return Ok(Value::Null);
@@ -1181,7 +1178,7 @@ impl<A: Access> Executor<'_, A> {
                     "exists() expects 1 argument".into(),
                 ));
             };
-            return Ok(match &self.q.hir.arenas.expressions.get(*arg).kind {
+            return Ok(match &self.q().hir.arenas.expressions.get(*arg).kind {
                 ExprKind::PatternExpr(_) => self.eval(*arg, row)?,
                 _ => Value::Boolean(!self.eval(*arg, row)?.is_null()),
             });

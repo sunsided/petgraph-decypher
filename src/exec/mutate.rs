@@ -661,7 +661,7 @@ impl<'q, A: Access> Executor<'q, A> {
     /// type, and any error of [`Executor::label_names`].
     fn created_type(&self, rel: &RelationshipPattern, row: &Row) -> Result<String> {
         if let [rel_type] = rel.types.as_slice() {
-            return Ok(self.q.rel_types[rel_type.0].clone());
+            return Ok(self.q().rel_types[rel_type.0].clone());
         }
 
         let Some(expr @ LabelExpr::Dynamic(_)) = &rel.type_expression else {
@@ -699,20 +699,20 @@ impl<'q, A: Access> Executor<'q, A> {
     /// The query outlives the executor's borrows, so names from it can be
     /// held while the graph is mutated.
     fn binding_name(&self, b: decypher::hir::BindingId) -> &'q str {
-        let q: &'q Unit = self.q;
+        let q: &'q Unit = self.q();
         &q.hir.arenas.bindings.get(b).name
     }
 
     /// The name of a property key of the current unit, borrowed from the
     /// query.
     fn key(&self, key: decypher::hir::arena::PropertyKeyId) -> &'q str {
-        let q: &'q Unit = self.q;
+        let q: &'q Unit = self.q();
         &q.keys[key.0]
     }
 
     /// The name of a label of the current unit, borrowed from the query.
     fn label(&self, label: decypher::hir::arena::LabelId) -> &'q str {
-        let q: &'q Unit = self.q;
+        let q: &'q Unit = self.q();
         &q.labels[label.0]
     }
 
@@ -845,7 +845,7 @@ impl<'q, A: Access> Executor<'q, A> {
         match item {
             SetItem::SetProperty { target, value } => {
                 let ExprKind::Property { base, key } =
-                    &self.q.hir.arenas.expressions.get(*target).kind
+                    &self.q().hir.arenas.expressions.get(*target).kind
                 else {
                     return Err(CypherError::InvalidQuery(
                         "SET needs a property as target".into(),
@@ -972,7 +972,7 @@ impl<'q, A: Access> Executor<'q, A> {
             match item {
                 RemoveItem::Property { target } => {
                     let ExprKind::Property { base, key } =
-                        &self.q.hir.arenas.expressions.get(*target).kind
+                        &self.q().hir.arenas.expressions.get(*target).kind
                     else {
                         return Err(CypherError::InvalidQuery(
                             "REMOVE needs a property as target".into(),

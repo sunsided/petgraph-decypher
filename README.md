@@ -75,9 +75,10 @@ assert_eq!(row.get("b.age"), Some(&Value::from(42)));
 | Scalar, string, math, list and graph functions (`labels`, `type`, `nodes`, `keys`, `toUpper`, `substring`, `sqrt`, `range`, …) | ✅ |
 | Newer functions: `to…OrNull`, `to…List`, `isEmpty`, `isNaN`, `nullIf`, `char_length`, `lower` / `upper` / `btrim`, `valueType`, `elementId`, `randomUUID`, `timestamp`, `round(x, precision, mode)`, `var` / `varP`, `normalize`, `cosh` / `sinh` / `tanh` / `coth`, `vector.similarity.cosine` / `.euclidean` | ✅ |
 | Cypher 25 expressions: `=~`, `\|\|` concatenation, type predicates (`IS ::`), `IS NORMALIZED`, `allReduce`, map comprehensions, interpolated strings (`s'…{x}…'`) | ✅ |
+| `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` subqueries, `[OPTIONAL] CALL { … }` with `(x)`, `(*)` and `()` scopes, also with `UNION` in the body | ✅ |
 | `shortestPath` / `allShortestPaths` / `SHORTEST` / `ANY`, quantified path patterns (`((a)-->(b)){1,3}`), `WALK` / `ACYCLIC`, `REPEATABLE ELEMENTS` | ❌ |
 | Temporal types and functions (`date()`, `duration()`, …), `IS BEFORE` / `IS AFTER` | ❌ |
-| `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` subqueries, `CALL`, procedures, `LOAD CSV` | ❌ |
+| `CALL { … } IN TRANSACTIONS`, procedures, `LOAD CSV` | ❌ |
 | Cypher 25 query composition (`NEXT`, `WHEN`, `{ … }`), `SHOW`, `EXPLAIN` / `PROFILE` | ❌ |
 | Spatial functions (`point`, `distance`) | ❌ |
 
@@ -88,10 +89,10 @@ Queries using a feature marked ❌ fail with an error (a parse error or
 
 `cargo test --test tck` executes the official openCypher TCK (release 2024.3,
 vendored in [`tests/tck`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/tck/README.md)) against petgraph graphs and
-compares result tables, errors and side effects: **2764 of 3897 scenarios
-pass**. Of the 1082 failing, most need temporal types; the others are
-`EXISTS` / `COUNT` subqueries, argument errors that decypher reports
-while preparing a query where the TCK expects them at runtime, and four
+compares result tables, errors and side effects: **2773 of 3897 scenarios
+pass**. Of the 1073 failing, most need temporal types; the others are
+argument errors that decypher reports while preparing a query where the
+TCK expects them at runtime, and four
 queries the TCK rejects but Neo4j, and so decypher, accepts. They are
 listed in `tests/tck/known_failures.txt`; the test fails if a new scenario
 breaks or a listed one starts passing.
