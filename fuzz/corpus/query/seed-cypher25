@@ -1,0 +1,1 @@
+RETURN 'a' || 'b', [1] || [2], 'abc' =~ 'a.*', 1 IS :: INTEGER NOT NULL, normalize('x', NFD) IS NFD NORMALIZED, allReduce(a = 0, x IN [1, 2] | a + x, a < 5), s'{1}-{true}', {x IN [1, 2] | toString(x): x}, vector.similarity.cosine([1, 2], [2, 1]), coth(1)

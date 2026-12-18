@@ -80,12 +80,13 @@ tasks:
       - cargo test --test conformance
 
   conformance:record:
-    desc: Re-record the function conformance suite from Neo4j 5.26 (needs Docker)
+    desc: Re-record the function conformance suite from Neo4j 5.26 and 2026.10 (needs Docker)
     preconditions:
       - sh: command -v docker >/dev/null 2>&1
         msg: Docker is needed to run Neo4j
     env:
       NEO4J5_URL: http://localhost:17474
+      NEO4J25_URL: http://localhost:17475
     cmds:
       - docker compose up -d --wait
       - defer: docker compose down -v

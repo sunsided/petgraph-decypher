@@ -13,6 +13,8 @@ use constraint_search::{Domain, Model, Solver, Table};
 mod aggregate;
 #[path = "cases/conversion.rs"]
 mod conversion;
+#[path = "cases/cypher25.rs"]
+mod cypher25;
 #[path = "cases/graph.rs"]
 mod graph;
 #[path = "cases/list.rs"]
@@ -34,11 +36,16 @@ pub struct Case {
     pub unordered_lists: bool,
 }
 
+/// The families that Neo4j 2026.10 records with `CYPHER 25`: their
+/// functions and operators are not in Neo4j 5.26.
+pub const CYPHER25: &[&str] = &["cypher25"];
+
 /// The families of cases, each written to `features/<family>.feature`.
 pub fn families() -> Vec<(&'static str, Vec<Case>)> {
     vec![
         ("aggregate", aggregate::cases()),
         ("conversion", conversion::cases()),
+        ("cypher25", cypher25::cases()),
         ("graph", graph::cases()),
         ("list", list::cases()),
         ("math", math::cases()),

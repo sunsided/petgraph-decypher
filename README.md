@@ -69,18 +69,17 @@ assert_eq!(row.get("b.age"), Some(&Value::from(42)));
 |---------|--------|
 | `MATCH`, `OPTIONAL MATCH`, `WHERE`, `WITH`, `UNWIND`, `RETURN`, `UNION [ALL]`, `;`-separated statements | ✅ |
 | `DISTINCT`, `ORDER BY`, `SKIP`, `LIMIT`, aggregation (`count`, `sum`, `avg`, `min`, `max`, `collect`, `stDev`, percentiles) | ✅ |
-| `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`), `SET`, `REMOVE`, `[DETACH] DELETE`, `FOREACH` | ✅ |
+| `CREATE`, `MERGE` (`ON CREATE` / `ON MATCH`) with static and dynamic labels and types (`:A&$(expr)`), `SET`, `REMOVE`, `[DETACH] DELETE`, `FOREACH` | ✅ |
 | Variable-length relationships (`*1..3`), path variables, `WHERE` inside node or relationship patterns, label expressions (`:A\|B`, `:!A`) and dynamic labels (`:$(expr)`, `:$any(expr)`) when matching | ✅ |
 | Parameters (`$name`), dynamic properties (`n[key]`, `SET n[key] = …`, `REMOVE n[key]`), dynamic labels in `SET` / `REMOVE`, list/pattern comprehensions, quantifiers, `reduce`, `CASE`, map projection, list slices | ✅ |
 | Scalar, string, math, list and graph functions (`labels`, `type`, `nodes`, `keys`, `toUpper`, `substring`, `sqrt`, `range`, …) | ✅ |
-| Newer functions: `to…OrNull`, `to…List`, `isEmpty`, `isNaN`, `nullIf`, `char_length`, `lower` / `upper` / `btrim`, `valueType`, `elementId`, `randomUUID`, `timestamp`, `round(x, precision, mode)`, `var` / `varP` | ✅ |
+| Newer functions: `to…OrNull`, `to…List`, `isEmpty`, `isNaN`, `nullIf`, `char_length`, `lower` / `upper` / `btrim`, `valueType`, `elementId`, `randomUUID`, `timestamp`, `round(x, precision, mode)`, `var` / `varP`, `normalize`, `cosh` / `sinh` / `tanh` / `coth`, `vector.similarity.cosine` / `.euclidean` | ✅ |
+| Cypher 25 expressions: `=~`, `\|\|` concatenation, type predicates (`IS ::`), `IS NORMALIZED`, `allReduce`, map comprehensions, interpolated strings (`s'…{x}…'`) | ✅ |
 | `shortestPath` / `allShortestPaths` / `SHORTEST` / `ANY`, quantified path patterns (`((a)-->(b)){1,3}`), `WALK` / `ACYCLIC`, `REPEATABLE ELEMENTS` | ❌ |
-| Label expressions and dynamic labels in `CREATE` / `MERGE` | ❌ |
-| Temporal types and functions (`date()`, `duration()`, …) | ❌ |
+| Temporal types and functions (`date()`, `duration()`, …), `IS BEFORE` / `IS AFTER` | ❌ |
 | `EXISTS { … }` / `COUNT { … }` / `COLLECT { … }` subqueries, `CALL`, procedures, `LOAD CSV` | ❌ |
-| `=~`, `\|\|` concatenation, type predicates (`IS ::`), `IS NORMALIZED`, `allReduce`, map comprehensions, interpolated strings, `IS BEFORE` / `IS AFTER` | ❌ |
 | Cypher 25 query composition (`NEXT`, `WHEN`, `{ … }`), `SHOW`, `EXPLAIN` / `PROFILE` | ❌ |
-| Spatial functions (`point`, `distance`), `vector.similarity.*`, `normalize`, hyperbolic functions | ❌ |
+| Spatial functions (`point`, `distance`) | ❌ |
 
 Queries using a feature marked ❌ fail with an error (a parse error or
 `CypherError::Unsupported`) instead of running with different semantics.
@@ -98,8 +97,9 @@ listed in `tests/tck/known_failures.txt`; the test fails if a new scenario
 breaks or a listed one starts passing.
 
 `cargo test --test conformance` checks every built-in function on a petgraph
-graph against results recorded from Neo4j 5.26: 1292 scenarios over typical,
-edge-case and wrongly typed arguments, of which 1224 match. The 68 others are
+graph against results recorded from Neo4j 5.26, and the Cypher 25 functions
+and operators against Neo4j 2026.10: 1974 scenarios over typical, edge-case
+and wrongly typed arguments, of which 1876 match. The 98 others are
 deliberate differences, listed in
 [`tests/conformance`](https://github.com/sunsided/petgraph-decypher/blob/main/tests/conformance/README.md). `tests/it/path_oracle.rs`
 checks variable-length matches and the path functions against a reference

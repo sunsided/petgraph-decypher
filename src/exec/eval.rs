@@ -3,15 +3,16 @@
 use std::cmp::Ordering;
 use std::rc::Rc;
 
+use decypher::ast::expr::NormalForm;
 use decypher::hir::arena::{LabelId, PropertyKeyId};
 use decypher::hir::expr::{
-    BinaryOp, CaseExpr, CollectionQuantifier, ComparisonOperator, ListComprehension, Literal,
-    MapProjectionItem, PatternComprehension, UnaryOp,
+    BinaryOp, CaseExpr, CollectionQuantifier, ComparisonOperator, InterpolatedPart,
+    ListComprehension, Literal, MapProjectionItem, PatternComprehension, UnaryOp,
 };
 use decypher::hir::{BindingId, ExprId, ExprKind, GraphPattern, LabelExpr};
 
 use super::functions::{self, Function, Scalar};
-use super::{Access, Executor, Result, Row, bound};
+use super::{Access, Executor, Result, Row, bound, type_predicate};
 use crate::element::{CypherEdge, CypherNode};
 use crate::error::CypherError;
 use crate::graph::CypherGraph;
@@ -53,21 +54,19 @@ fn from_truth(t: Option<bool>) -> Value {
 /// other also give `null`. An ordering with `NaN` and a number is `false`.
 /// The string operators give `null` unless both operands are strings.
 ///
-/// # Errors
-///
-/// Returns [`CypherError::Unsupported`] for `=~`.
-fn compare(op: ComparisonOperator, a: &Value, b: &Value) -> Result<Value> {
+/// `=~` goes to [`Executor::regex_match`] and gives `null` here.
+fn compare(op: ComparisonOperator, a: &Value, b: &Value) -> Value {
     use ComparisonOperator as C;
-    Ok(match op {
+    match op {
         C::Eq => from_truth(a.cypher_eq(b)),
         C::Ne => from_truth(a.cypher_eq(b).map(|e| !e)),
         C::Lt | C::Le | C::Gt | C::Ge => {
             if a.is_null() || b.is_null() {
-                return Ok(Value::Null);
+                return Value::Null;
             }
             let nan = |v: &Value| matches!(v, Value::Float(f) if f.is_nan());
             if (nan(a) || nan(b)) && a.as_f64().is_some() && b.as_f64().is_some() {
-                return Ok(Value::Boolean(false));
+                return Value::Boolean(false);
             }
             match a.cypher_cmp(b) {
                 None => Value::Null,
@@ -87,10 +86,72 @@ fn compare(op: ComparisonOperator, a: &Value, b: &Value) -> Result<Value> {
             }),
             _ => Value::Null,
         },
-        C::RegexMatch => {
-            return Err(CypherError::Unsupported("regular expressions (=~)".into()));
+        C::RegexMatch => Value::Null,
+    }
+}
+
+/// `a || b`: concatenates two strings or two lists.
+///
+/// Like Neo4j at runtime, the types are checked first: an operand that is
+/// not a string, a list or `null` is an error even when the other one is
+/// `null`. Otherwise a `null` operand gives `null`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] for an operand that is not a
+/// string, a list or `null`, and for a string with a list.
+fn concat(a: Value, b: Value) -> Result<Value> {
+    for v in [&a, &b] {
+        if !matches!(v, Value::Null | Value::String(_) | Value::List(_)) {
+            return Err(type_error("||", v));
         }
+    }
+
+    match (a, b) {
+        (Value::Null, _) | (_, Value::Null) => Ok(Value::Null),
+        (Value::String(x), Value::String(y)) => Ok(Value::String(x + &y)),
+        (Value::List(mut x), Value::List(y)) => {
+            x.extend(y);
+            Ok(Value::List(x))
+        }
+        (_, other) => Err(type_error("||", &other)),
+    }
+}
+
+/// `form` of `IS [form] NORMALIZED`, or `None` for `null` and for a value
+/// that is not a string.
+fn is_normalized(value: &Value, form: Option<NormalForm>) -> Option<bool> {
+    let Value::String(s) = value else {
+        return None;
+    };
+
+    Some(match form.unwrap_or(NormalForm::Nfc) {
+        NormalForm::Nfc => unicode_normalization::is_nfc(s),
+        NormalForm::Nfd => unicode_normalization::is_nfd(s),
+        NormalForm::Nfkc => unicode_normalization::is_nfkc(s),
+        NormalForm::Nfkd => unicode_normalization::is_nfkd(s),
     })
+}
+
+/// The text of one `{expr}` part of an interpolated string, as `toString`
+/// gives it. `None` for `null`, which makes the whole string `null`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::TypeMismatch`] for a value that `toString` does
+/// not convert, such as a list or a map.
+fn interpolated_text(value: Value) -> Result<Option<String>> {
+    match value {
+        Value::Null => Ok(None),
+        Value::String(s) => Ok(Some(s)),
+        v @ (Value::Integer(_) | Value::Float(_) | Value::Boolean(_)) => {
+            match functions::call(Scalar::ToString, vec![v])? {
+                Value::String(s) => Ok(Some(s)),
+                _ => Ok(None),
+            }
+        }
+        other => Err(type_error("interpolated string", &other)),
+    }
 }
 
 /// The comparison operator of a binary operator; `None` for the other
@@ -218,6 +279,37 @@ fn list_index(len: usize, i: i64) -> Option<usize> {
     usize::try_from(from_start).ok().filter(|&i| i < len)
 }
 
+/// The parts of `reduce` and `allReduce`.
+struct Fold {
+    /// The accumulator variable.
+    accumulator: BindingId,
+    /// The initial value of the accumulator.
+    init: ExprId,
+    /// The variable bound to each item of the list.
+    variable: BindingId,
+    /// The list to fold.
+    list: ExprId,
+    /// The next accumulator value, from the accumulator and the item.
+    expression: ExprId,
+}
+
+/// The parts of a map comprehension. See [`Executor::map_comprehension`].
+struct MapComprehension {
+    /// The variable bound to each key of a map source; `None` for a list
+    /// source.
+    key_variable: Option<BindingId>,
+    /// The variable bound to each list item or map value.
+    variable: BindingId,
+    /// The list or map to walk.
+    source: ExprId,
+    /// The optional `WHERE` filter.
+    filter: Option<ExprId>,
+    /// The key of each result entry. Must be a string.
+    key: ExprId,
+    /// The value of each result entry.
+    value: ExprId,
+}
+
 /// The value of a literal.
 fn literal(lit: &Literal) -> Value {
     match lit {
@@ -237,17 +329,10 @@ fn literal(lit: &Literal) -> Value {
 fn unsupported(expr: &ExprKind) -> CypherError {
     CypherError::Unsupported(
         match expr {
-            // shortcut: allReduce is rejected rather than evaluated; implement
-            // it with quantified path patterns, where it is used.
-            ExprKind::Reduce { .. } => "allReduce",
             ExprKind::ExistsSubquery(_)
             | ExprKind::CountSubquery(_)
             | ExprKind::CollectSubquery(_) => "EXISTS / COUNT / COLLECT subqueries",
-            ExprKind::IsNormalized { .. } => "IS NORMALIZED",
-            ExprKind::IsTyped { .. } => "type predicates",
-            ExprKind::MapComprehension { .. } => "map comprehensions",
             ExprKind::Chronological { .. } => "chronological comparisons (IS BEFORE, IS AFTER, …)",
-            ExprKind::InterpolatedString { .. } => "interpolated strings",
             _ => "this expression",
         }
         .into(),
@@ -323,15 +408,16 @@ impl<A: Access> Executor<'_, A> {
     ///
     /// Most operators propagate `null`: a `null` operand gives `null`. Reads
     /// of an element that this query deleted fail. The row stays unchanged;
-    /// scoped variables (list comprehensions, `reduce`) bind in a copy.
+    /// scoped variables (comprehensions, `reduce`) bind in a copy.
     ///
     /// # Errors
     ///
     /// Returns [`CypherError::TypeMismatch`] for an operand of the wrong
     /// type, [`CypherError::RuntimeError`] for overflow or a read of a deleted
     /// element, [`CypherError::DivisionByZero`] for an integer division by 0,
-    /// and [`CypherError::Unsupported`] for expressions that this crate does
-    /// not run (subqueries, `=~`, `allReduce` and others).
+    /// [`CypherError::InvalidQuery`] for an invalid `=~` pattern or `IS ::`
+    /// type, and [`CypherError::Unsupported`] for expressions that this crate
+    /// does not run (subqueries and chronological comparisons).
     pub(super) fn eval(&self, id: ExprId, row: &Row) -> Result<Value> {
         let q = self.q;
         let expr = &q.hir.arenas.expressions.get(id).kind;
@@ -369,28 +455,93 @@ impl<A: Access> Executor<'_, A> {
                 collection,
                 predicate,
             } => self.collection_filter(*quantifier, *variable, *collection, *predicate, row),
+            ExprKind::Reduce { .. } | ExprKind::MapComprehension { .. } => self.scoped(expr, row),
+            ExprKind::NodeLabels { base, labels } => self.node_labels(*base, labels, row),
+            ExprKind::LabelCheck { base, expression } => self.label_check(*base, expression, row),
+            ExprKind::ListIndex { list, index } => self.index_access(*list, *index, row),
+            ExprKind::ListSlice { list, start, end } => self.list_slice(*list, *start, *end, row),
+            ExprKind::MapProjection { base, items } => self.map_projection(*base, items, row),
+            ExprKind::IsNormalized { .. } | ExprKind::IsTyped { .. } => {
+                self.is_predicate(expr, row)
+            }
+            ExprKind::InterpolatedString { parts } => self.interpolated_string(parts, row),
+            ExprKind::ExistsSubquery(_)
+            | ExprKind::CountSubquery(_)
+            | ExprKind::CollectSubquery(_)
+            | ExprKind::Chronological { .. } => Err(unsupported(expr)),
+        }
+    }
+
+    /// `reduce`, `allReduce` and map comprehensions: the expressions that
+    /// bind their own variables in a copy of `row`.
+    fn scoped(&self, expr: &ExprKind, row: &Row) -> Result<Value> {
+        match expr {
             ExprKind::Reduce {
                 accumulator,
                 init,
                 variable,
                 list,
                 expression,
-                predicate: None,
-            } => self.reduce(*accumulator, *init, *variable, *list, *expression, row),
-            ExprKind::NodeLabels { base, labels } => self.node_labels(*base, labels, row),
-            ExprKind::LabelCheck { base, expression } => self.label_check(*base, expression, row),
-            ExprKind::ListIndex { list, index } => self.index_access(*list, *index, row),
-            ExprKind::ListSlice { list, start, end } => self.list_slice(*list, *start, *end, row),
-            ExprKind::MapProjection { base, items } => self.map_projection(*base, items, row),
-            ExprKind::Reduce { .. }
-            | ExprKind::ExistsSubquery(_)
-            | ExprKind::CountSubquery(_)
-            | ExprKind::CollectSubquery(_)
-            | ExprKind::IsNormalized { .. }
-            | ExprKind::IsTyped { .. }
-            | ExprKind::MapComprehension { .. }
-            | ExprKind::Chronological { .. }
-            | ExprKind::InterpolatedString { .. } => Err(unsupported(expr)),
+                predicate,
+            } => {
+                let fold = Fold {
+                    accumulator: *accumulator,
+                    init: *init,
+                    variable: *variable,
+                    list: *list,
+                    expression: *expression,
+                };
+                match predicate {
+                    None => self.reduce(&fold, row),
+                    Some(p) => self.all_reduce(&fold, *p, row),
+                }
+            }
+            ExprKind::MapComprehension {
+                key_variable,
+                variable,
+                source,
+                filter,
+                key,
+                value,
+            } => self.map_comprehension(
+                &MapComprehension {
+                    key_variable: *key_variable,
+                    variable: *variable,
+                    source: *source,
+                    filter: *filter,
+                    key: *key,
+                    value: *value,
+                },
+                row,
+            ),
+            _ => Err(unsupported(expr)),
+        }
+    }
+
+    /// `x IS [NOT] [form] NORMALIZED` and `x IS [NOT] :: type`.
+    ///
+    /// `IS NORMALIZED` gives `null` for a value that is not a string.
+    /// `IS ::` never gives `null`: `null` is a value of every nullable type.
+    fn is_predicate(&self, expr: &ExprKind, row: &Row) -> Result<Value> {
+        match expr {
+            ExprKind::IsNormalized {
+                operand,
+                negated,
+                form,
+            } => {
+                let normalized = is_normalized(&self.eval(*operand, row)?, *form);
+                Ok(from_truth(normalized.map(|n| n != *negated)))
+            }
+            ExprKind::IsTyped {
+                operand,
+                negated,
+                type_name,
+            } => {
+                let value = self.eval(*operand, row)?;
+                let accepts = type_predicate::parse(type_name)?.accepts(&value);
+                Ok(Value::Boolean(accepts != *negated))
+            }
+            _ => Err(unsupported(expr)),
         }
     }
 
@@ -537,29 +688,127 @@ impl<A: Access> Executor<'_, A> {
     ///
     /// A `null` list gives `null`. The accumulator and the variable bind in
     /// a copy of `row`; `init` is evaluated on `row` itself.
-    fn reduce(
-        &self,
-        accumulator: BindingId,
-        init: ExprId,
-        variable: BindingId,
-        list: ExprId,
-        expression: ExprId,
-        row: &Row,
-    ) -> Result<Value> {
-        let items = match self.eval(list, row)? {
-            Value::Null => return Ok(Value::Null),
-            Value::List(items) => items,
-            other => return Err(type_error("reduce", &other)),
+    fn reduce(&self, fold: &Fold, row: &Row) -> Result<Value> {
+        let Some(items) = self.fold_items(fold, row)? else {
+            return Ok(Value::Null);
         };
         let mut inner = row.clone();
-        inner[accumulator.0] = Some(Rc::new(self.eval(init, row)?));
+        inner[fold.accumulator.0] = Some(Rc::new(self.eval(fold.init, row)?));
         for item in items {
-            inner[variable.0] = Some(Rc::new(item));
-            let next = self.eval(expression, &inner)?;
-            inner[accumulator.0] = Some(Rc::new(next));
+            self.fold_step(fold, item, &mut inner)?;
         }
 
-        Ok(bound(&inner, accumulator))
+        Ok(bound(&inner, fold.accumulator))
+    }
+
+    /// `allReduce(accumulator = init, variable IN list | expression,
+    /// predicate)`: whether `predicate` holds for the accumulator after
+    /// each step. The initial value is not tested.
+    ///
+    /// A `null` list gives `null`. The fold stops at the first `false`. A
+    /// `null` predicate result makes the result `null` unless a later step
+    /// gives `false`.
+    fn all_reduce(&self, fold: &Fold, predicate: ExprId, row: &Row) -> Result<Value> {
+        let Some(items) = self.fold_items(fold, row)? else {
+            return Ok(Value::Null);
+        };
+        let mut inner = row.clone();
+        inner[fold.accumulator.0] = Some(Rc::new(self.eval(fold.init, row)?));
+        let mut result = Some(true);
+        for item in items {
+            self.fold_step(fold, item, &mut inner)?;
+            match truth(&self.eval(predicate, &inner)?, "allReduce")? {
+                Some(false) => return Ok(Value::Boolean(false)),
+                None => result = None,
+                Some(true) => {}
+            }
+        }
+
+        Ok(from_truth(result))
+    }
+
+    /// The list that a fold walks, or `None` for `null`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] for a value that is not a list.
+    fn fold_items(&self, fold: &Fold, row: &Row) -> Result<Option<Vec<Value>>> {
+        match self.eval(fold.list, row)? {
+            Value::Null => Ok(None),
+            Value::List(items) => Ok(Some(items)),
+            other => Err(type_error("reduce", &other)),
+        }
+    }
+
+    /// One step of a fold: binds `item`, then stores the next accumulator
+    /// value in `inner`.
+    fn fold_step(&self, fold: &Fold, item: Value, inner: &mut Row) -> Result<()> {
+        inner[fold.variable.0] = Some(Rc::new(item));
+        let next = self.eval(fold.expression, inner)?;
+        inner[fold.accumulator.0] = Some(Rc::new(next));
+        Ok(())
+    }
+
+    /// `{variable IN list WHERE filter | key: value}`, or with a map
+    /// source `{key_variable: variable IN map WHERE filter | key: value}`.
+    ///
+    /// A `null` source gives `null`. The variables bind in a copy of `row`.
+    /// When two entries have the same key, the later one wins.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] for a source of the wrong type
+    /// and for a key that is not a string.
+    fn map_comprehension(&self, mc: &MapComprehension, row: &Row) -> Result<Value> {
+        let entries: Vec<(Option<Value>, Value)> =
+            match (self.eval(mc.source, row)?, mc.key_variable) {
+                (Value::Null, _) => return Ok(Value::Null),
+                (Value::List(items), None) => items.into_iter().map(|v| (None, v)).collect(),
+                (Value::Map(map), Some(_)) => map
+                    .into_iter()
+                    .map(|(k, v)| (Some(Value::String(k)), v))
+                    .collect(),
+                (other, _) => return Err(type_error("map comprehension", &other)),
+            };
+        let mut inner = row.clone();
+        let mut out = Properties::new();
+        for (entry_key, entry_value) in entries {
+            if let (Some(binding), Some(k)) = (mc.key_variable, entry_key) {
+                inner[binding.0] = Some(Rc::new(k));
+            }
+            inner[mc.variable.0] = Some(Rc::new(entry_value));
+            if let Some(filter) = mc.filter
+                && !self.is_true(filter, &inner)?
+            {
+                continue;
+            }
+
+            let Value::String(key) = self.eval(mc.key, &inner)? else {
+                return Err(CypherError::TypeMismatch(
+                    "a map comprehension key must be a string".into(),
+                ));
+            };
+            out.insert(key, self.eval(mc.value, &inner)?);
+        }
+
+        Ok(Value::Map(out))
+    }
+
+    /// `s'text {expr} text'`: the parts joined, each `{expr}` as `toString`
+    /// gives it. A `null` part makes the whole string `null`.
+    fn interpolated_string(&self, parts: &[InterpolatedPart], row: &Row) -> Result<Value> {
+        let mut out = String::new();
+        for part in parts {
+            match part {
+                InterpolatedPart::Text(text) => out.push_str(text),
+                InterpolatedPart::Expr(e) => match interpolated_text(self.eval(*e, row)?)? {
+                    Some(text) => out.push_str(&text),
+                    None => return Ok(Value::Null),
+                },
+            }
+        }
+
+        Ok(Value::String(out))
     }
 
     /// `n:A:B`: whether the node `base` has all `labels`.
@@ -725,6 +974,54 @@ impl<A: Access> Executor<'_, A> {
         Ok(Value::Map(map))
     }
 
+    /// `<`, `=`, `STARTS WITH`, `=~` and the other comparison operators.
+    /// See [`compare`] and [`Executor::regex_match`].
+    fn compare(&self, op: ComparisonOperator, a: &Value, b: &Value) -> Result<Value> {
+        match op {
+            ComparisonOperator::RegexMatch => self.regex_match(a, b),
+            _ => Ok(compare(op, a, b)),
+        }
+    }
+
+    /// `text =~ pattern`: whether the whole of `text` matches the regular
+    /// expression `pattern`.
+    ///
+    /// Like `STARTS WITH`, and like Neo4j at runtime, `null` or an operand
+    /// that is not a string gives `null`. The pattern uses the syntax of the
+    /// `regex` crate, which is close to Java's.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] for an invalid pattern.
+    fn regex_match(&self, text: &Value, pattern: &Value) -> Result<Value> {
+        let (Value::String(text), Value::String(pattern)) = (text, pattern) else {
+            return Ok(Value::Null);
+        };
+
+        Ok(Value::Boolean(self.regex(pattern)?.is_match(text)))
+    }
+
+    /// The compiled regular expression for `pattern`, anchored at both
+    /// ends: `=~` matches the whole string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] for an invalid pattern.
+    fn regex(&self, pattern: &str) -> Result<regex::Regex> {
+        if let Some(re) = self.regexes.borrow().get(pattern) {
+            return Ok(re.clone());
+        }
+
+        let re = regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+            .map_err(|e| CypherError::InvalidQuery(format!("invalid regular expression: {e}")))?;
+        let mut cache = self.regexes.borrow_mut();
+        if cache.len() < super::REGEX_CACHE_SIZE {
+            cache.insert(pattern.to_owned(), re.clone());
+        }
+
+        Ok(re)
+    }
+
     /// A comparison chain `a < b < c`: `a < b AND b < c`, each operand
     /// evaluated once.
     fn comparison(
@@ -737,7 +1034,7 @@ impl<A: Access> Executor<'_, A> {
         let mut result = Some(true);
         for (op, rhs) in operators {
             let rhs = self.eval(*rhs, row)?;
-            match truth(&compare(*op, &lhs, &rhs)?, "comparison")? {
+            match truth(&self.compare(*op, &lhs, &rhs)?, "comparison")? {
                 Some(false) => result = Some(false),
                 None if result != Some(false) => result = None,
                 _ => {}
@@ -767,6 +1064,7 @@ impl<A: Access> Executor<'_, A> {
                 Ok(from_truth(logic(op, a, b)))
             }
             BinaryOp::In => self.in_list(left, right, row),
+            BinaryOp::Concat => concat(self.eval(left, row)?, self.eval(right, row)?),
             BinaryOp::Is | BinaryOp::IsNot => {
                 Err(CypherError::Unsupported(format!("operator {op:?}")))
             }
@@ -774,7 +1072,7 @@ impl<A: Access> Executor<'_, A> {
                 let a = self.eval(left, row)?;
                 let b = self.eval(right, row)?;
                 match comparison_op(op) {
-                    Some(c) => compare(c, &a, &b),
+                    Some(c) => self.compare(c, &a, &b),
                     None => arithmetic(op, a, b),
                 }
             }
