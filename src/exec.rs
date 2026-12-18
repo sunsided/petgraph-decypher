@@ -10,10 +10,12 @@ mod eval;
 pub(crate) mod functions;
 mod mutate;
 mod pattern;
+mod type_predicate;
 mod value_type;
 
+use std::cell::RefCell;
 use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use decypher::hir::ops::{
@@ -80,7 +82,13 @@ pub(crate) struct Executor<'q, A: Access> {
     /// When the query started, in milliseconds since the Unix epoch:
     /// `timestamp()` returns the same value for the whole query.
     started_ms: i64,
+    /// The compiled patterns of `=~`, by pattern text. Holds at most
+    /// [`REGEX_CACHE_SIZE`] patterns; further ones compile on each use.
+    regexes: RefCell<HashMap<String, regex::Regex>>,
 }
+
+/// The most `=~` patterns that one query keeps compiled.
+const REGEX_CACHE_SIZE: usize = 64;
 
 impl<'q, A: Access> Executor<'q, A> {
     /// Runs every statement; the result is the last statement's.
@@ -120,6 +128,7 @@ impl<'q, A: Access> Executor<'q, A> {
             started_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX)),
+            regexes: RefCell::new(HashMap::new()),
         };
         ex.enter_unit(0);
         match ex.run_statements() {

@@ -5,6 +5,7 @@
 
 mod builder;
 mod export;
+mod expressions;
 mod functions;
 mod parser;
 mod path_oracle;

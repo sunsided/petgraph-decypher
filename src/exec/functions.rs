@@ -3,6 +3,8 @@
 
 use std::collections::BTreeSet;
 
+mod vector;
+
 use super::Ordered;
 use crate::error::CypherError;
 use crate::value::{Value, float_from_int, float_from_len, format_float, int_from_len};
@@ -163,6 +165,23 @@ pub(crate) enum Scalar {
     Radians,
     /// `haversin(x)`: half the versine of `x`, `(1 - cos(x)) / 2`.
     Haversin,
+    /// `cosh(x)`: the hyperbolic cosine.
+    Cosh,
+    /// `sinh(x)`: the hyperbolic sine.
+    Sinh,
+    /// `tanh(x)`: the hyperbolic tangent.
+    Tanh,
+    /// `coth(x)`: the hyperbolic cotangent, `cosh(x) / sinh(x)`; `NaN` for 0.
+    Coth,
+    /// `normalize(s[, form])`: the string in a Unicode normal form, `NFC`
+    /// by default.
+    Normalize,
+    /// `vector.similarity.cosine(a, b)`: `(1 + cos θ) / 2` for the angle θ
+    /// between two vectors.
+    VectorCosine,
+    /// `vector.similarity.euclidean(a, b)`: `1 / (1 + d²)` for the euclidean
+    /// distance `d` between two vectors.
+    VectorEuclidean,
     /// `rand()`: a random float in `[0, 1)`.
     Rand,
     /// `toBooleanOrNull(x)`: like `toBoolean`, but `null` for an unsupported type.
@@ -258,6 +277,13 @@ const SCALARS: &[(&str, Scalar)] = &[
     ("degrees", Scalar::Degrees),
     ("radians", Scalar::Radians),
     ("haversin", Scalar::Haversin),
+    ("cosh", Scalar::Cosh),
+    ("sinh", Scalar::Sinh),
+    ("tanh", Scalar::Tanh),
+    ("coth", Scalar::Coth),
+    ("normalize", Scalar::Normalize),
+    ("vector.similarity.cosine", Scalar::VectorCosine),
+    ("vector.similarity.euclidean", Scalar::VectorEuclidean),
     ("rand", Scalar::Rand),
     ("toBooleanOrNull", Scalar::ToBooleanOrNull),
     ("toIntegerOrNull", Scalar::ToIntegerOrNull),
@@ -749,6 +775,9 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
         }
         S::RandomUuid => arity(name, &args, 0).map(|()| Value::String(random_uuid())),
         S::NullIf => null_if(name, args),
+        S::Normalize => normalize(name, &args),
+        S::VectorCosine => vector::similarity(name, vector::Similarity::Cosine, &args),
+        S::VectorEuclidean => vector::similarity(name, vector::Similarity::Euclidean, &args),
         // `float_op` above handles these.
         S::Acos
         | S::Asin
@@ -760,6 +789,10 @@ pub(crate) fn call(f: Scalar, args: Vec<Value>) -> Result<Value, CypherError> {
         | S::Exp
         | S::Floor
         | S::Haversin
+        | S::Cosh
+        | S::Sinh
+        | S::Tanh
+        | S::Coth
         | S::Log
         | S::Log10
         | S::Radians
@@ -805,8 +838,61 @@ fn float_op(f: Scalar) -> Option<fn(f64) -> f64> {
         S::Degrees => f64::to_degrees,
         S::Radians => f64::to_radians,
         S::Haversin => |x| (1.0 - x.cos()) / 2.0,
+        S::Cosh => f64::cosh,
+        S::Sinh => f64::sinh,
+        S::Tanh => f64::tanh,
+        // Neo4j gives `NaN` for 0, not an infinity.
+        S::Coth => |x| {
+            if x == 0.0 {
+                f64::NAN
+            } else {
+                x.cosh() / x.sinh()
+            }
+        },
         _ => return None,
     })
+}
+
+/// `normalize(s[, form])`: `s` in the Unicode normal form `form` (`'NFC'`,
+/// `'NFD'`, `'NFKC'` or `'NFKD'`), `NFC` by default.
+///
+/// A `null` string gives `null`.
+///
+/// # Errors
+///
+/// [`CypherError::InvalidQuery`] for an argument count other than 1 or 2 and
+/// for an unknown normal form, and [`CypherError::TypeMismatch`] for a
+/// string or form that is not a string.
+fn normalize(name: &str, args: &[Value]) -> Result<Value, CypherError> {
+    use unicode_normalization::UnicodeNormalization as _;
+    let (s, form) = match args {
+        [s] => (s, "NFC"),
+        [s, Value::String(form)] => (s, form.as_str()),
+        [_, other] => return Err(type_error(name, other)),
+        _ => {
+            return Err(CypherError::InvalidQuery(format!(
+                "{name}() expects 1 or 2 arguments, got {}",
+                args.len()
+            )));
+        }
+    };
+    let s = match s {
+        Value::Null => return Ok(Value::Null),
+        Value::String(s) => s,
+        other => return Err(type_error(name, other)),
+    };
+
+    Ok(Value::String(match form {
+        "NFC" => s.nfc().collect(),
+        "NFD" => s.nfd().collect(),
+        "NFKC" => s.nfkc().collect(),
+        "NFKD" => s.nfkd().collect(),
+        _ => {
+            return Err(CypherError::InvalidQuery(format!(
+                "{name}(): invalid normal form, expected NFC, NFD, NFKC or NFKD"
+            )));
+        }
+    }))
 }
 
 /// `size(x)`: the number of elements of a list, or of characters of a string.
