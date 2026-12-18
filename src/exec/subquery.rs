@@ -52,7 +52,16 @@ fn join_call(
     results: BodyRows,
     out: &mut Vec<Row>,
 ) {
-    if !returns || (results.is_empty() && call.optional) {
+    if !returns {
+        out.push(row);
+        return;
+    }
+
+    if results.is_empty() && call.optional {
+        let mut row = row;
+        for &binding in &call.exported_bindings {
+            row[binding.0] = Some(Rc::new(Value::Null));
+        }
         out.push(row);
         return;
     }
