@@ -404,3 +404,17 @@ fn exists_checks_a_property() {
     assert_eq!(row.get("b"), Some(&Value::from(false)));
     assert_eq!(row.get("c"), Some(&Value::from(false)));
 }
+
+/// `atan2` names the argument that is not a number, also when it is the
+/// second one.
+#[test]
+fn atan2_reports_the_wrong_argument() {
+    let g = Graph::<NodeData, EdgeData>::new();
+    let params = petgraph_decypher::Parameters::from([("p".to_owned(), Value::from("x"))]);
+    for query in ["RETURN atan2($p, 1) AS v", "RETURN atan2(1, $p) AS v"] {
+        let Err(CypherError::TypeMismatch(message)) = g.cypher_params(query, &params) else {
+            panic!("{query} must fail with a type mismatch");
+        };
+        assert_eq!(message, "atan2() does not accept STRING");
+    }
+}
