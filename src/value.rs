@@ -342,17 +342,30 @@ impl fmt::Display for Value {
     }
 }
 
-/// Renders a float the way `toString` does: always with a fractional part
-/// or an exponent, and `NaN`, `Infinity` or `-Infinity` for the special
-/// values.
+/// Renders a float the way `toString` does, which follows Java's
+/// `Double.toString`: decimal notation for magnitudes in `[10⁻³, 10⁷)`,
+/// else scientific notation such as `1.0E20`. The digits are the shortest
+/// that read back as `x`, but at least two: a one-digit value takes the
+/// two-digit decimal nearest to `x` (`4.9E-324`). `NaN`, `Infinity` and
+/// `-Infinity` name the special values.
 pub(crate) fn format_float(x: f64) -> String {
     if x.is_nan() {
-        "NaN".into()
-    } else if x.is_infinite() {
-        if x > 0.0 { "Infinity" } else { "-Infinity" }.into()
-    } else {
-        format!("{x:?}")
+        return "NaN".into();
     }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.into();
+    }
+
+    let magnitude = x.abs();
+    if magnitude == 0.0 || (1e-3..1e7).contains(&magnitude) {
+        return format!("{x:?}");
+    }
+    let mut scientific = format!("{x:e}");
+    if !scientific.contains('.') {
+        scientific = format!("{x:.1e}");
+    }
+
+    scientific.replace('e', "E")
 }
 
 /// Writes `s` as a single-quoted Cypher string literal. Cypher string
@@ -517,6 +530,27 @@ mod tests {
         assert_eq!(Value::from(1.0).to_string(), "1.0");
         assert_eq!(Value::from(f64::NAN).to_string(), "NaN");
         assert_eq!(Value::from(f64::NEG_INFINITY).to_string(), "-Infinity");
+    }
+
+    /// Floats render as Java's `Double.toString` does, as Neo4j 2026.10
+    /// shows.
+    #[test]
+    fn floats_render_like_java() {
+        for (x, text) in [
+            (1e7, "1.0E7"),
+            (9_999_999.0, "9999999.0"),
+            (0.001, "0.001"),
+            (0.0009, "9.0E-4"),
+            (-1.5e-10, "-1.5E-10"),
+            (123_456_789.0, "1.23456789E8"),
+            (1e100, "1.0E100"),
+            (-0.0, "-0.0"),
+            (f64::from_bits(1), "4.9E-324"),
+            (f64::from_bits(2), "9.9E-324"),
+            (1.5e-323, "1.5E-323"),
+        ] {
+            assert_eq!(format_float(x), text);
+        }
     }
 
     /// `Display` puts map keys in backticks when they are not identifiers.
