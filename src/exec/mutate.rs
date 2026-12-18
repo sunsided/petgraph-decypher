@@ -426,27 +426,62 @@ fn storable(properties: Properties) -> Result<Properties> {
 }
 
 /// Rejects a pattern that `CREATE` / `MERGE` cannot create, before
-/// anything is created.
+/// anything is matched or created.
 ///
-/// Only plain labels are created: dropping `:A|B` or `:$(expr)` would
-/// silently create a node without them.
+/// A node can have static and dynamic (`$(expr)`) labels, joined by `:` or
+/// `&`. A relationship needs one static type or one dynamic type. Other label
+/// expressions (`:A|B`, `:!A`, `:%`, `:$any(…)`) do not name the labels to
+/// create.
 ///
 /// # Errors
 ///
-/// Returns [`CypherError::Unsupported`] for a node with a label expression,
-/// and [`CypherError::InvalidQuery`] for a relationship that does not have
-/// exactly one type.
-fn check_creatable(pattern: &GraphPattern) -> Result<()> {
-    if pattern.nodes.iter().any(|n| n.label_expression.is_some()) {
-        return Err(CypherError::Unsupported(
-            "label expressions and dynamic labels in CREATE / MERGE".into(),
-        ));
+/// Returns [`CypherError::InvalidQuery`] for a label expression that does
+/// not name the labels to create, and for a relationship without exactly
+/// one type.
+pub(super) fn check_creatable(pattern: &GraphPattern) -> Result<()> {
+    for node in &pattern.nodes {
+        if let Some(expr) = &node.label_expression {
+            creatable_labels(expr, &mut Vec::new())?;
+        }
     }
 
     for rel in &pattern.relationships {
-        if rel.types.len() != 1 {
+        let dynamic = matches!(rel.type_expression, Some(LabelExpr::Dynamic(_)));
+        let one_type = match &rel.type_expression {
+            None => rel.types.len() == 1,
+            Some(_) => dynamic && rel.types.is_empty(),
+        };
+        if !one_type {
+            return Err(one_type_error());
+        }
+    }
+
+    Ok(())
+}
+
+/// The error for a created relationship without exactly one type.
+fn one_type_error() -> CypherError {
+    CypherError::InvalidQuery(
+        "CREATE and MERGE need exactly one type for every relationship".into(),
+    )
+}
+
+/// Collects the parts of a label expression that `CREATE` / `MERGE` can
+/// create into `out`: static names and dynamic labels, joined by `&`.
+///
+/// # Errors
+///
+/// Returns [`CypherError::InvalidQuery`] for any other part.
+fn creatable_labels<'e>(expr: &'e LabelExpr, out: &mut Vec<&'e LabelExpr>) -> Result<()> {
+    match expr {
+        LabelExpr::Name(_) | LabelExpr::Dynamic(_) => out.push(expr),
+        LabelExpr::And(a, b) => {
+            creatable_labels(a, out)?;
+            creatable_labels(b, out)?;
+        }
+        LabelExpr::Or(..) | LabelExpr::Not(_) | LabelExpr::Wildcard | LabelExpr::DynamicAny(_) => {
             return Err(CypherError::InvalidQuery(
-                "CREATE needs exactly one type for every relationship".into(),
+                "CREATE and MERGE accept only static and $(…) labels, joined by : or &".into(),
             ));
         }
     }
@@ -504,7 +539,6 @@ impl<'q, A: Access> Executor<'q, A> {
         row: &mut Row,
         merge: bool,
     ) -> Result<()> {
-        check_creatable(pattern)?;
         let mut nodes = Vec::with_capacity(pattern.nodes.len());
         for node in &pattern.nodes {
             nodes.push(self.create_node(node, row, merge)?);
@@ -545,11 +579,7 @@ impl<'q, A: Access> Executor<'q, A> {
                 other.type_name()
             ))),
             None => {
-                let labels = node
-                    .labels
-                    .iter()
-                    .map(|l| self.q.labels[l.0].clone())
-                    .collect();
+                let labels = self.created_labels(node, row)?;
                 let properties = self.created_properties(node.properties, row, merge)?;
                 let variable = node.binding.map(|b| self.binding_name(b));
                 let id = self.access.create_node(variable, labels, properties)?;
@@ -577,11 +607,7 @@ impl<'q, A: Access> Executor<'q, A> {
         row: &mut Row,
         merge: bool,
     ) -> Result<EdgeIndex> {
-        let [rel_type] = rel.types.as_slice() else {
-            return Err(CypherError::InvalidQuery(
-                "CREATE needs exactly one type for every relationship".into(),
-            ));
-        };
+        let rel_type = self.created_type(rel, row)?;
         // `CREATE` requires a direction; an undirected `MERGE` creates
         // its relationship left to right.
         let (source, target) = match rel.direction {
@@ -590,18 +616,62 @@ impl<'q, A: Access> Executor<'q, A> {
         };
         let properties = self.created_properties(rel.properties, row, merge)?;
         let variable = rel.binding.map(|b| self.binding_name(b));
-        let id = self.access.create_edge(
-            variable,
-            source,
-            target,
-            self.q.rel_types[rel_type.0].clone(),
-            properties,
-        )?;
+        let id = self
+            .access
+            .create_edge(variable, source, target, rel_type, properties)?;
         if let Some(b) = rel.binding {
             row[b.0] = Some(Rc::new(Value::Relationship(id)));
         }
 
         Ok(id)
+    }
+
+    /// The labels of a new node: its static labels, then the labels of its
+    /// label expression, in source order and without duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns any error of [`check_creatable`] or [`Executor::label_names`].
+    fn created_labels(&self, node: &NodePattern, row: &Row) -> Result<Vec<String>> {
+        let mut parts = Vec::new();
+        if let Some(expr) = &node.label_expression {
+            creatable_labels(expr, &mut parts)?;
+        }
+        let parts: Vec<LabelExpr> = parts.into_iter().cloned().collect();
+        let mut labels: Vec<String> = node
+            .labels
+            .iter()
+            .map(|l| self.label(*l).to_owned())
+            .collect();
+        for name in self.label_names(&parts, row)? {
+            if !labels.contains(&name) {
+                labels.push(name);
+            }
+        }
+
+        Ok(labels)
+    }
+
+    /// The type of a new relationship: its static type, or the single type
+    /// its `$(expr)` evaluates to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::InvalidQuery`] unless there is exactly one
+    /// type, and any error of [`Executor::label_names`].
+    fn created_type(&self, rel: &RelationshipPattern, row: &Row) -> Result<String> {
+        if let [rel_type] = rel.types.as_slice() {
+            return Ok(self.q.rel_types[rel_type.0].clone());
+        }
+
+        let Some(expr @ LabelExpr::Dynamic(_)) = &rel.type_expression else {
+            return Err(one_type_error());
+        };
+        let mut names = self.label_names(std::slice::from_ref(expr), row)?;
+        match names.pop() {
+            Some(name) if names.is_empty() => Ok(name),
+            _ => Err(one_type_error()),
+        }
     }
 
     /// The properties of a new element: its evaluated property map without
@@ -657,8 +727,15 @@ impl<'q, A: Access> Executor<'q, A> {
         }
     }
 
-    /// The labels of `SET n:…` / `REMOVE n:…`: static names, and dynamic ones
-    /// (`$(expr)`) that evaluate to a string or a list of strings.
+    /// The labels of `SET n:…` / `REMOVE n:…`, `CREATE` and `MERGE`: static
+    /// names, and dynamic ones (`$(expr)`) that evaluate to a string or a
+    /// list of strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CypherError::TypeMismatch`] for a dynamic label that is not
+    /// a string or a list of strings, and [`CypherError::InvalidQuery`] for
+    /// an empty name or another label expression.
     fn label_names(&self, labels: &[LabelExpr], row: &Row) -> Result<Vec<String>> {
         let not_a_string = |v: &Value| {
             CypherError::TypeMismatch(format!(
@@ -689,6 +766,13 @@ impl<'q, A: Access> Executor<'q, A> {
                 }
             }
         }
+
+        if names.iter().any(String::is_empty) {
+            return Err(CypherError::InvalidQuery(
+                "a label or relationship type cannot be empty".into(),
+            ));
+        }
+
         Ok(names)
     }
 
