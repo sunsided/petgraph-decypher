@@ -409,30 +409,70 @@ fn inline_pattern_where_filters_matches() {
     );
 }
 
+/// `CREATE` and `MERGE` create static and `$(…)` labels and types.
 #[test]
-fn query_mut_rejects_labels_create_would_drop() {
+fn query_mut_creates_dynamic_labels_and_types() {
     let mut g = Graph::<NodeData, EdgeData>::new();
-    let p = params([("l", Value::from("Q"))]);
+    let p = params([
+        ("l", Value::from("Q")),
+        ("ls", Value::from(vec!["A", "B"])),
+        ("t", Value::from("T")),
+    ]);
+    let r = g
+        .cypher_mut_params(
+            "CREATE (n:X&$($l):$($ls))-[r:$($t)]->(m) RETURN labels(n) AS l, type(r) AS t",
+            &p,
+        )
+        .unwrap();
+    assert_eq!(column(&r, "l"), vec![Value::from(vec!["X", "Q", "A", "B"])]);
+    assert_eq!(column(&r, "t"), vec![Value::from("T")]);
+    let r = g
+        .cypher_mut_params("MERGE (n:$($l)) RETURN count(n) AS c", &p)
+        .unwrap();
+    assert_eq!(
+        column(&r, "c"),
+        vec![Value::from(1)],
+        "MERGE matches the node"
+    );
+    g.cypher_mut_params("MERGE (n:$(['M', 'N']))", &p).unwrap();
+    let r = g.cypher("MATCH (n:M:N) RETURN count(n) AS c").unwrap();
+    assert_eq!(
+        column(&r, "c"),
+        vec![Value::from(1)],
+        "MERGE creates the node"
+    );
+}
+
+/// Label expressions that do not name the labels to create are errors,
+/// also when `MERGE` would find a match, and also for an empty or `null`
+/// dynamic label.
+#[test]
+fn query_mut_rejects_labels_create_cannot_create() {
+    let mut g = Graph::<NodeData, EdgeData>::new();
+    g.cypher_mut("CREATE (:A), (:B)").unwrap();
+    let p = params([("e", Value::from("")), ("two", Value::from(vec!["T", "U"]))]);
     for query in [
-        "CREATE (n:$($l)) RETURN n",
-        "MERGE (n:$($l)) RETURN n",
         "CREATE (n:A|B) RETURN n",
+        "MERGE (n:A|B) RETURN n",
+        "MERGE (n:!A) RETURN n",
+        "CREATE (n:$any(['A'])) RETURN n",
+        "CREATE (n:$($e)) RETURN n",
+        "CREATE ()-[:$($two)]->()",
+        "CREATE ()-[:$any('T')]->()",
     ] {
         assert!(
             matches!(
                 g.cypher_mut_params(query, &p),
-                Err(CypherError::Unsupported(_))
+                Err(CypherError::InvalidQuery(_))
             ),
             "{query} should be rejected"
         );
     }
-    assert_eq!(g.node_count(), 0);
-    // Matching on dynamic labels still works.
-    g.cypher_mut("CREATE (:Q)").unwrap();
-    let r = g
-        .cypher_params("MATCH (n:$($l)) RETURN count(n) AS c", &p)
-        .unwrap();
-    assert_eq!(column(&r, "c"), vec![Value::from(1)]);
+    assert!(matches!(
+        g.cypher_mut("CREATE (n:$(null))"),
+        Err(CypherError::TypeMismatch(_))
+    ));
+    assert_eq!(g.node_count(), 2);
 }
 
 #[test]

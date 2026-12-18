@@ -1,0 +1,1 @@
+MATCH (n:A) CREATE (m:B&$('C'))-[:$('T')]->(n) MERGE (k:$(['D', 'E'])) RETURN labels(m), labels(k)

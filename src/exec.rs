@@ -347,6 +347,7 @@ impl<'q, A: Access> Executor<'q, A> {
     /// `CREATE`: creates the pattern once per row and binds its new
     /// elements in the row.
     fn create(&mut self, c: &CreateOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        mutate::check_creatable(&c.pattern)?;
         let mut out = Vec::with_capacity(rows.len());
         for mut row in rows {
             self.create_pattern(&c.pattern, &mut row, false)?;
@@ -358,6 +359,8 @@ impl<'q, A: Access> Executor<'q, A> {
 
     /// `MERGE`: the rows of [`Executor::merge`] for each row.
     fn merge_rows(&mut self, m: &MergeOp, rows: Vec<Row>) -> Result<Vec<Row>> {
+        // Checked before matching, so the result does not depend on the graph.
+        mutate::check_creatable(&m.pattern)?;
         let mut out = Vec::new();
         for row in rows {
             out.extend(self.merge(m, row)?);
