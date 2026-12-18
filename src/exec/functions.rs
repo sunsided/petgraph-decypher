@@ -1290,7 +1290,10 @@ fn atan2(name: &str, args: &[Value]) -> Result<Value, CypherError> {
     match (args[0].as_f64(), args[1].as_f64()) {
         (Some(y), Some(x)) => Ok(Value::Float(y.atan2(x))),
         _ if args[0].is_null() || args[1].is_null() => Ok(Value::Null),
-        _ => Err(type_error("atan2", &args[0])),
+        (y, _) => {
+            let wrong = if y.is_none() { &args[0] } else { &args[1] };
+            Err(type_error(name, wrong))
+        }
     }
 }
 

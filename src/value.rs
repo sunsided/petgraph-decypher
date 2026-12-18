@@ -330,7 +330,8 @@ impl fmt::Display for Value {
                     if i > 0 {
                         write!(f, ", ")?;
                     }
-                    write!(f, "{k}: {v}")?;
+                    write_map_key(k, f)?;
+                    write!(f, ": {v}")?;
                 }
                 write!(f, "}}")
             }
@@ -372,6 +373,27 @@ fn write_string_literal(s: &str, out: &mut impl fmt::Write) -> fmt::Result {
     }
 
     out.write_char('\'')
+}
+
+/// Writes `key` as a Cypher map key. A plain identifier is written as it
+/// is. Any other key is put in backticks, with each backtick doubled, so
+/// the result reads back as `key`.
+fn write_map_key(key: &str, out: &mut impl fmt::Write) -> fmt::Result {
+    if is_plain_identifier(key) {
+        return out.write_str(key);
+    }
+
+    out.write_char('`')?;
+    out.write_str(&key.replace('`', "``"))?;
+    out.write_char('`')
+}
+
+/// Whether `key` is a Cypher identifier that needs no backticks: a letter
+/// or `_`, then letters, digits or `_`.
+fn is_plain_identifier(key: &str) -> bool {
+    let mut chars = key.chars();
+    chars.next().is_some_and(|c| c.is_alphabetic() || c == '_')
+        && chars.all(|c| c.is_alphanumeric() || c == '_')
 }
 
 impl From<bool> for Value {
@@ -495,5 +517,17 @@ mod tests {
         assert_eq!(Value::from(1.0).to_string(), "1.0");
         assert_eq!(Value::from(f64::NAN).to_string(), "NaN");
         assert_eq!(Value::from(f64::NEG_INFINITY).to_string(), "-Infinity");
+    }
+
+    /// `Display` puts map keys in backticks when they are not identifiers.
+    #[test]
+    fn display_quotes_map_keys() {
+        let map = Value::Map(
+            [("plain_1", 1), ("a b", 2), ("x`y", 3), ("", 4)]
+                .into_iter()
+                .map(|(k, v)| (k.to_owned(), Value::from(v)))
+                .collect(),
+        );
+        assert_eq!(map.to_string(), "{``: 4, `a b`: 2, plain_1: 1, `x``y`: 3}");
     }
 }
