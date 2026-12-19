@@ -84,7 +84,8 @@ pub(crate) struct Executor<'q, A: Access> {
     /// `timestamp()` returns the same value for the whole query.
     started_ms: i64,
     /// The compiled patterns of `=~`, by pattern text. Holds at most
-    /// [`REGEX_CACHE_SIZE`] patterns; further ones compile on each use.
+    /// [`REGEX_CACHE_SIZE`] patterns; a full cache is cleared before it
+    /// takes the next one.
     regexes: RefCell<HashMap<String, regex::Regex>>,
 }
 
