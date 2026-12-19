@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.5](https://github.com/sunsided/petgraph-decypher/compare/v0.3.4...v0.3.5) - 2026-12-19
+
+### Changed
+
+- Say that the publish token comes from the auth action
+- Write the publish log outside the package
+
 ## [0.3.4](https://github.com/sunsided/petgraph-decypher/compare/v0.3.3...v0.3.4) - 2026-12-19
 
 ### Added
