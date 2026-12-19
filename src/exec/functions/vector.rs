@@ -82,16 +82,17 @@ fn invalid(name: &str, arg: &str) -> CypherError {
 /// [`CypherError::RuntimeError`] for a vector of length 0 or with a value
 /// that is not finite.
 fn cosine(name: &str, a: &[f64], b: &[f64]) -> Result<f32, CypherError> {
-    let norm = |v: &[f64]| v.iter().map(|x| x * x).sum::<f64>();
-    for (arg, v) in [("a", a), ("b", b)] {
-        let n = norm(v);
+    let norm = |arg: &str, v: &[f64]| {
+        let n = v.iter().map(|x| x * x).sum::<f64>();
         if n == 0.0 || !n.is_finite() {
             return Err(invalid(name, arg));
         }
-    }
+        Ok(n)
+    };
+    let (norm_a, norm_b) = (norm("a", a)?, norm("b", b)?);
 
     let dot: f64 = a.iter().zip(b).map(|(x, y)| x * y).sum();
-    let cos = dot / (norm(a) * norm(b)).sqrt();
+    let cos = dot / (norm_a * norm_b).sqrt();
     Ok(to_f32(f64::midpoint(1.0, cos)).clamp(0.0, 1.0))
 }
 
