@@ -22,7 +22,8 @@ applyTo: "Cargo.toml,release-plz.toml,.github/workflows/release-plz.yml,.github/
   `README.md`, `docs/mermaid.html` and `benches/`.
 - release-plz runs in git-only mode. It creates the tags and the GitHub Releases.
   `publish-crates-io.yml` publishes from the tag in the `crates-io` environment with
-  trusted publishing (`id-token: write`, no `CARGO_REGISTRY_TOKEN`). Keep this setup.
+  trusted publishing (`id-token: write`, no `CARGO_REGISTRY_TOKEN` secret: the token
+  comes from `crates-io-auth-action` for each run). Keep this setup.
 - The imperative verb in each commit subject sets the changelog group and the bump
   (`release-plz.toml`). In 0.x, an addition is a patch bump and a breaking change is a minor
   bump. A `custom_major_increment_regex` on a 0.x crate is a bug. If a subject hides a
