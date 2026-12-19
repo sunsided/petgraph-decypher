@@ -1015,9 +1015,12 @@ impl<A: Access> Executor<'_, A> {
         let re = regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
             .map_err(|e| CypherError::InvalidQuery(format!("invalid regular expression: {e}")))?;
         let mut cache = self.regexes.borrow_mut();
-        if cache.len() < super::REGEX_CACHE_SIZE {
-            cache.insert(pattern.to_owned(), re.clone());
+        // A full cache starts again, so the patterns of the later rows get
+        // a place too.
+        if cache.len() >= super::REGEX_CACHE_SIZE {
+            cache.clear();
         }
+        cache.insert(pattern.to_owned(), re.clone());
 
         Ok(re)
     }
